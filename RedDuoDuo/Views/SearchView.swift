@@ -10,9 +10,8 @@ struct SearchView: View {
     @State private var error: String?
     @State private var searched = false
     @State private var safeInsets = RDScreenMetrics.keyWindowSafeAreaInsets
-    @State private var scrollOffset: CGFloat = 0
-    @State private var scrollBaseY: CGFloat?
-    @State private var wasScrolledPastTopBar = false
+    @State private var scrolledPastTopBar = false
+    @State private var scrollTracker = RDScrollTracker()
     @FocusState private var searchFocused: Bool
 
     private let quick = ["灵葫仙缘", "御狐", "凡修逆仙", "末世第一粮仓"]
@@ -63,16 +62,9 @@ struct SearchView: View {
                             }
                             .coordinateSpace(name: "search-scroll")
                             .onPreferenceChange(RDScrollOffsetYKey.self) { minY in
-                                guard minY.isFinite else { return }
-                                let base = scrollBaseY ?? minY
-                                if scrollBaseY == nil { scrollBaseY = minY }
-                                let offset = base - minY
-                                scrollOffset = offset
-                                let crossed = offset > 28
-                                if crossed && !wasScrolledPastTopBar {
-                                    RDHaptics.shared.playStickyBarCrossed()
-                                }
-                                wasScrolledPastTopBar = crossed
+                                let e = scrollTracker.updateVertical(minY)
+                                if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
+                                if e.entered { RDHaptics.shared.playStickyBarCrossed() }
                             }
                             .onReceive(NotificationCenter.default.publisher(for: .rdScrollToTop)) { note in
                                 if let tab = note.object as? Int, tab == 2 {
@@ -105,7 +97,7 @@ struct SearchView: View {
     // MARK: - 顶栏与大标题
 
     private func topBar(leadingPad: CGFloat, trailingPad: CGFloat) -> some View {
-        let scrolled = scrollOffset > 28
+        let scrolled = scrolledPastTopBar
         return HStack(spacing: 10) {
             HStack(spacing: 8) {
                 RDGemPlayMark(size: 22)

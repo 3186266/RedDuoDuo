@@ -33,6 +33,171 @@ enum HGCurrentPlayer {
     private static func b64(_ b:[UInt8])->String { Data(b).base64EncodedString() }
     private static func bad()->ProviderError { .invalid("当前播放器签名参数无效") }
 
+    /// medusa 设备令牌：`A` + 24 字符 base64url 进程 nonce（7.4.7.32 起必填，写入设备信封字段 5 与消息字段 16）。
+    private static let defaultProcessNonce: String = "A" + Data(Bytes.random(18)).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+    private static let defaultProcessStarted: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+
+    static func encodeV5Query(_ pairs: [(String, String)]) -> String {
+        pairs.map { encV5($0.0) + "=" + encV5($0.1) }.joined(separator: "&")
+    }
+
+    private static func encV5(_ str: String) -> String {
+        var out = ""
+        out.reserveCapacity(str.utf8.count + 8)
+        for c in str.utf8 {
+            let keep = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+                c == 45 || c == 95 || c == 46 || c == 126 || c == 42
+            if keep { out.append(Character(UnicodeScalar(c))) }
+            else { out += String(format: "%%%02X", c) }
+        }
+        return out
+    }
+
+    /// Medusa v5 mobile playback signer (7.4.7.32 video_model/v1, preload/v1 & video_tab/v1, field 21 = 369).
+    static func signPlaybackV5(
+        pairs: [(String, String)],
+        nowMillis: Int64,
+        body: [UInt8],
+        includeBodyHeaders: Bool? = nil,
+        entropy: [UInt8]? = nil,
+        processNonce: String = defaultProcessNonce,
+        processStarted: Int64 = defaultProcessStarted,
+        field21: Int? = 369
+    ) throws -> (query: String, headers: [String: String]) {
+        let ent = entropy ?? Bytes.random(20)
+        guard nowMillis > 1000, ent.count >= 20 else { throw bad() }
+        let withBodyHeaders = includeBodyHeaders ?? !body.isEmpty
+        let base = pairs.filter { $0.0 != "_rticket" }
+        let ts = UInt32(truncatingIfNeeded: nowMillis / 1000)
+        let digest = HGPlayerSign.md5(body)
+        let tsBytes = HGPlayerSign.le32(ts)
+        for offset in Int64(0)..<1024 {
+            let ticket = nowMillis + offset
+            let next = base + [("_rticket", String(ticket))]
+            let query = encodeV5Query(next)
+            let qhash = HGPlayerSign.sm3(Array(query.utf8))
+            let low = Int(HGPlayerSign.getIV(HGPlayerSign.getIV(HGPlayerSign.getIV(0x20230928, qhash), digest), tsBytes) & 15)
+            if low != 12 { continue }
+            var values: [String: String] = [:]
+            for (k, v) in next { values[k] = v }
+            var headers: [String: String] = [
+                "x-khronos": String(ts),
+                "x-helios": helios(UInt64(ts), "646637794", "8662", le(ent, 4)),
+                "x-ss-req-ticket": ticket,
+                "x-medusa": try medusaV5(qhash: qhash, digest: digest, ts: ts, values: values,
+                                         msgRand: le(ent, 0), nonce: le(ent, 8), packedRand: le(ent, 12),
+                                         envLaunch: 100 + Int64(le(ent, 16) % 21),
+                                         envPid: 10001 + Int64((le(ent, 16) >> 8) % 2000),
+                                         nowMS: Int64(Date().timeIntervalSince1970 * 1000),
+                                         pNonce: processNonce, pStarted: processStarted, field21: field21),
+            ]
+            if withBodyHeaders {
+                headers["Content-Type"] = "application/json; charset=utf-8"
+                headers["x-ss-stub"] = HGPlayerSign.hexStr(digest).uppercased()
+            }
+            return (query, headers)
+        }
+        throw ProviderError.upstream("v5 播放签名分支搜索失败")
+    }
+
+    static func hashF13V5(_ qhash: [UInt8], _ digest: [UInt8], _ ts: UInt32) throws -> [UInt8] {
+        let tsBytes = HGPlayerSign.le32(ts)
+        let low = Int(HGPlayerSign.getIV(HGPlayerSign.getIV(HGPlayerSign.getIV(0x20230928, qhash), digest), tsBytes) & 15)
+        guard low == 12 else { throw bad() }
+        let ivV1: UInt32 = 0x9d4a97c2
+        let count = ivV1 &+ ts
+        let tt = factorTable.map { rr($0, Int((count &+ 1) & 31)) }
+        let shift = UInt16((count &+ 2) & 7)
+        let pad = padding.map { v -> UInt8 in
+            let c = UInt16(v) | (UInt16(v) << 8)
+            return UInt8((c >> shift) & 255)
+        }
+        let data = qhash + digest + tsBytes + pad + [0, 0, 0, 0, 0, 0, 1, 0xa0]
+        let di = HGPlayerSign.expandWords(data)
+        let ini = factorIV.map { rr($0, Int(count & 31)) }
+        let chosen: [UInt32] = [96, 1, 3, 4, 0, 6, 5, 2, 0, 7, 7]
+        let d = HGPlayerSign.mixRounds(ini, chosen, di, tt, ivV1)
+        let ret = (0..<8).flatMap { HGPlayerSign.be32(d[$0] &+ ini[$0]) }
+        let folded = (0..<16).map { ret[$0] ^ ret[$0 + 16] }
+        let check = HGPlayerSign.sumMD5(folded) | 0x20
+        return folded + HGPlayerSign.le32(check)
+    }
+
+    private static func medusaV5(
+        qhash: [UInt8],
+        digest: [UInt8],
+        ts: UInt32,
+        values: [String: String],
+        msgRand: UInt32,
+        nonce: UInt32,
+        packedRand: UInt32,
+        envLaunch: Int64,
+        envPid: Int64,
+        nowMS: Int64,
+        pNonce: String,
+        pStarted: Int64,
+        field21: Int?
+    ) throws -> String {
+        let f13 = try hashF13V5(qhash, digest, ts)
+        let flags = [UInt8](repeating: 0, count: 8)
+        let version = values["version_name"] ?? ""
+        let did = values["device_id"] ?? ""
+        let osVer = values["os_version"] ?? "16"
+        let devType = values["device_type"] ?? "25053RT47C"
+        let brand = values["device_brand"] ?? "HONOR"
+        let channel = values["channel"] ?? "update_64"
+        func n(_ tag: UInt32, _ v: Int64) -> [UInt8] { HGPlayerSign.pSInt(tag, v) }
+        func s(_ tag: UInt32, _ v: String) -> [UInt8] { HGPlayerSign.pStr(tag, v) }
+        // 7.4.7.32 设备信封已补齐到字段 38；缺项会让匿名设备在取流时收到 HTTP 200 空包。
+        var deviceInfo = n(1, 1) + n(2, 2) + s(3, "8662") + s(4, did)
+        deviceInfo += s(5, pNonce) + s(6, "!noperm!") + n(7, -888888) + n(8, -888888) + n(9, 3) + n(10, -888888) + s(11, "!notset!")
+        deviceInfo += s(12, "Asia/Shanghai,8") + s(13, "zh_CN") + n(14, 4)
+        for tag in 16...21 { deviceInfo += HGPlayerSign.pFloat(UInt32(tag), 0) }
+        deviceInfo += s(22, osVer) + n(23, 41) + n(24, 36)
+        deviceInfo += n(25, pStarted) + n(26, pStarted) + n(27, pStarted) + n(28, nowMS) + n(29, -1)
+        deviceInfo += s(30, devType) + s(31, brand) + s(32, devType) + s(33, devType)
+        deviceInfo += s(34, brand) + s(35, brand) + s(36, brand) + n(38, 31)
+
+        let nested13 = n(1, Int64(ts)) + n(2, -2) + n(4, 200)
+        var env = n(1, envLaunch) + n(2, 247235599) + n(3, 247235596) + n(5, 7)
+        env += s(6, "v04.10.03.04-bugfix") + n(7, envPid) + s(8, channel)
+        env += HGPlayerSign.pBytes(12, deviceInfo) + HGPlayerSign.pBytes(13, nested13) + s(14, version)
+
+        let f15 = n(1, 305) + n(2, 4) + n(3, 694367) + n(5, 1621072674)
+        var msg = HGPlayerSign.pBytes(1, header) + n(2, 5) + n(3, Int64(msgRand)) + s(4, "8662")
+        msg += s(5, did) + s(6, "646637794") + s(7, version) + s(8, "v04.10.03-ml-android")
+        msg += n(9, 0x040a0300) + HGPlayerSign.pBytes(10, flags) + n(12, Int64(ts)) + HGPlayerSign.pBytes(13, f13)
+        msg += HGPlayerSign.pBytes(14, Array(qhash.prefix(6)))
+        msg += HGPlayerSign.pBytes(15, f15) + s(16, pNonce)
+        msg += n(17, Int64(ts)) + s(20, "none") + (field21.map { n(21, Int64($0)) } ?? []) + HGPlayerSign.pBytes(23, env)
+        msg += s(24, #"{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}"#)
+        let (hash, seed) = HGPlayerSign.keyHash(material, nonce)
+        var tr = Array((flags + HGPlayerSign.xmxor(msg, hash)).reversed())
+        for i in 0..<tr.count { tr[i] ^= seed[(~i) & 3] }
+        let check: UInt32 = 0x18000001 | (UInt32(qhash[0] & 63) << 14) | (UInt32(f13[0] & 63) << 8)
+        var packed: [UInt8] = [0xca] + HGPlayerSign.le32(packedRand) + HGPlayerSign.le32(check) + tr
+        packed += [UInt8((nonce >> 16) & 255), UInt8((nonce >> 24) & 255)]
+        guard packed.count >= 248 else { throw bad() }
+        let lane = [6, 5, 3, 4, 2, 7, 1, 0]
+        let bits = [1, 7, 3, 6, 2, 0, 4, 5]
+        var plain = [UInt8](repeating: 0, count: 31)
+        for i in 0..<248 { plain[i / 8] |= ((packed[i] >> lane[i % 8]) & 1) << bits[i % 8] }
+        let channelBytes = try transform(plain, HGPlayerSign.md5(Array(material[0..<16])), HGPlayerSign.md5(Array(material[16..<32])), Int(ts & 3))
+        var bodyOut = packed
+        for i in 0..<248 {
+            let clearMask = ~UInt8(1 << lane[i % 8])
+            let bit = ((channelBytes[i / 8] >> bits[i % 8]) & 1) << lane[i % 8]
+            bodyOut[i] = (bodyOut[i] & clearMask) | bit
+        }
+        var hdr = HGPlayerSign.le32(5) + header
+        let mask = HGPlayerSign.le32(ts)
+        for i in hdr.indices { hdr[i] ^= mask[i & 3] }
+        return b64(hdr + [UInt8(nonce & 255), UInt8((nonce >> 8) & 255), 0, 1, channelBytes[31]] + bodyOut)
+    }
+
     static func sign(pairs:[(String,String)], nowMillis:Int64, deviceID:String, versionName:String, body:[UInt8], entropy:[UInt8]? = nil) throws -> (query:String,headers:[String:String]) {
         let ent=entropy ?? (0..<24).map { _ in UInt8.random(in:0...255) }
         guard nowMillis>=1000, nowMillis<=Int64(Int32.max)*1000-128, !deviceID.isEmpty,deviceID.count<=64,!versionName.isEmpty,versionName.count<=32,ent.count==24 else { throw bad() }

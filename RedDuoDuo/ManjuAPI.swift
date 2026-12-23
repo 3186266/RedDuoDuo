@@ -88,6 +88,8 @@ actor ManjuAPI {
     private var identity: Identity?
     private var authSession: AuthSession?
     private var consecutiveRegistrations = 0
+    /// 播放 V5 专用匿名设备身份（与目录/登录身份隔离）。
+    private var playbackV5Identity: HGPlaybackV5Identity?
 
     /// 跨域名显式管理 Cookie，禁用 URLSession 自动 CookieJar，避免 .snssdk.com 与 .fqnovel.com 隔离。
     private lazy var session: URLSession = {
@@ -948,7 +950,112 @@ actor ManjuAPI {
     /// 3. 有 H.264 时，H.264 候选取最高档排第一；
     /// 4. 无 H.264 时，取最低档 HEVC/bytevc1 排第一；
     /// 5. 其余可播候选排在其后，供播放页逐档降级重试。
+    /// 取用可用的 V5 播放身份：5 分钟内复用，过期或强制时重新注册；注册失败退回已保存/公开兜底身份。
+    private func ensurePlaybackV5Identity(forceNew: Bool) async throws -> HGPlaybackV5Identity {
+        if !forceNew {
+            if let current = playbackV5Identity ?? HGPlaybackV5.loadSaved(), current.isFresh {
+                playbackV5Identity = current
+                return current
+            }
+        }
+        do {
+            let fresh = try await HGPlaybackV5.register(using: session)
+            playbackV5Identity = fresh
+            HGPlaybackV5.save(fresh)
+            AppLog.write("PLAYV5 identity registered did_len=\(fresh.deviceID.count) iid_len=\(fresh.iid.count) offset=\(fresh.serverOffsetMS ?? 0)ms")
+            return fresh
+        } catch {
+            AppLog.write("PLAYV5 identity register failed=\(error.localizedDescription)")
+            if let saved = playbackV5Identity ?? HGPlaybackV5.loadSaved(), !saved.deviceID.isEmpty {
+                return saved
+            }
+            return HGPlaybackV5.fallback
+        }
+    }
+
+    /// V5 播放取流（video_tab GET + Medusa V5 签名）：返回按现有口径排序的候选；
+    /// 全部为空/无法解析时返回 nil，交由旧链路兜底。
+    private func playbackCandidatesV5(vid: String, seriesID: String) async throws -> [StreamInfo]? {
+        var identity = try await ensurePlaybackV5Identity(forceNew: false)
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                identity = try await ensurePlaybackV5Identity(forceNew: true)
+            }
+            let nowMS = HGPlaybackV5.signNowMS(identity: identity)
+            let signed: (query: String, headers: [String: String])
+            do {
+                signed = try HGCurrentPlayer.signPlaybackV5(
+                    pairs: HGPlaybackV5.tabPairs(vid: vid, identity: identity),
+                    nowMillis: nowMS, body: [], includeBodyHeaders: false, field21: 369
+                )
+            } catch {
+                AppLog.write("PLAYV5 sign failed vid=\(vid) attempt=\(attempt + 1) error=\(error.localizedDescription)")
+                continue
+            }
+            var sawUsableResponse = false
+            for host in HGPlaybackV5.tabHosts {
+                guard let url = URL(string: "https://" + host + HGPlaybackV5.tabPath + "?" + signed.query) else { continue }
+                var request = URLRequest(url: url)
+                request.httpMethod = "GET"
+                request.timeoutInterval = 12
+                request.setValue(HGPlaybackV5.tabUA, forHTTPHeaderField: "User-Agent")
+                request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Accept")
+                request.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
+                for (k, v) in signed.headers { request.setValue(v, forHTTPHeaderField: k) }
+                do {
+                    let (data, response) = try await session.data(for: request)
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    let logid = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Tt-Logid") ?? "-"
+                    AppLog.write("PLAYV5 tab host=\(host) vid=\(vid) attempt=\(attempt + 1) status=\(status) bytes=\(data.count) logid=\(logid)")
+                    guard status == 200, !data.isEmpty else { continue }
+                    guard let json = try? JSONSerialization.jsonObject(with: data) else { continue }
+                    if let root = json as? [String: Any] {
+                        if let code = JSONValue.int(root["code"]), code != 0 {
+                            AppLog.write("PLAYV5 code=\(code) msg=\(JSONValue.string(root["message"]) ?? "-")")
+                            continue
+                        }
+                        if let base = root["BaseResp"] as? [String: Any],
+                           let statusCode = JSONValue.int(base["StatusCode"]), statusCode != 0 {
+                            AppLog.write("PLAYV5 BaseResp status=\(statusCode) msg=\(JSONValue.string(base["StatusMessage"]) ?? "-")")
+                            continue
+                        }
+                    }
+                    sawUsableResponse = true
+                    let pseudo = Identity(deviceID: identity.deviceID, iid: identity.iid, cdid: identity.cdid,
+                                          openudid: identity.openudid, clientudid: "", ttreq: "",
+                                          registeredAt: identity.registeredAt)
+                    if let summary = parseStreamCandidates(json: json, vid: vid, seriesID: seriesID, identity: pseudo) {
+                        let ranked = Self.rankCandidates(summary.candidates)
+                        if let chosen = ranked.first {
+                            let h264Count = ranked.filter { $0.isH264 }.count
+                            AppLog.write("PLAYV5 streams=\(summary.totalStreams) candidates=\(ranked.count) skip_vc2=\(summary.skippedVC2) skip_key=\(summary.skippedKey) h264=\(h264Count) max_server=\(summary.maxServerHeight)p")
+                            AppLog.write("PLAYV5 chosen vid=\(vid) host=\(chosen.info.domain) codec=\(chosen.info.codec) def=\(chosen.info.definition) size=\(chosen.info.fileSize) encrypted=\(chosen.info.isEncrypted) key=\(chosen.info.keyHex == nil ? "clear" : "present") attempt=\(attempt + 1)")
+                            consecutiveRegistrations = 0
+                            return ranked.map(\.info)
+                        }
+                        if summary.skippedVC2 > 0 {
+                            AppLog.write("PLAYV5 unsupported vid=\(vid) skip_vc2=\(summary.skippedVC2) skip_key=\(summary.skippedKey)")
+                            throw ManjuError.noMainURL("该集仅提供 bytevc2 (bvc2) 编码流，当前播放器暂不支持解码")
+                        }
+                    }
+                } catch let error as ManjuError {
+                    throw error
+                } catch {
+                    AppLog.write("PLAYV5 tab host=\(host) error=\(error.localizedDescription)")
+                }
+            }
+            // 有效响应解析不出流时不再换身份重试；全空/被风控拒绝时换新身份再试一轮。
+            if sawUsableResponse { break }
+        }
+        return nil
+    }
+
     func playbackCandidates(vid: String, seriesID: String) async throws -> [StreamInfo] {
+        // 2026-12 起旧 v3 播放接口对所有设备返回 HTTP 200 空包；先走 V5 协议。
+        if let v5 = try await playbackCandidatesV5(vid: vid, seriesID: seriesID) {
+            return v5
+        }
+
         let primaryBody = try buildPlaybackBody(vid: vid, deviceLevel: 3)
 
         struct UnsupportedStreamError: Error { let message: String }
@@ -1105,8 +1212,20 @@ actor ManjuAPI {
     private func parseStreamCandidates(json: Any, vid: String, seriesID: String, identity: Identity) -> ParsedStreamSummary? {
         guard let root = json as? [String: Any],
               let data = root["data"] as? [String: Any] else { return nil }
-        var entry = data[vid] as? [String: Any]
-        if entry == nil { entry = data.values.compactMap { $0 as? [String: Any] }.first }
+        // 兼容旧结构 data[vid] / data.1004[vid]，以及 V5 video_tab 的 data.video_model_data[vid]。
+        var bucket = data
+        for _ in 0..<2 {
+            if let wrapped = bucket["video_model_data"] as? [String: Any] { bucket = wrapped; continue }
+            if let wrapped = bucket["1004"] as? [String: Any] { bucket = wrapped; continue }
+            break
+        }
+        var entry = bucket[vid] as? [String: Any]
+        if entry == nil {
+            entry = bucket.values.compactMap { $0 as? [String: Any] }.first { $0["video_model"] != nil }
+        }
+        if entry == nil {
+            entry = bucket.values.compactMap { $0 as? [String: Any] }.first
+        }
         guard let payload = entry else { return nil }
 
         var model: Any? = payload["video_model"]

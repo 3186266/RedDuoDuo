@@ -5,6 +5,7 @@
 // components, glassEffect and iOS 27.1 reservedRegions layout hooks.
 import SwiftUI
 import UIKit
+import QuartzCore
 
 // RedDuoDuo 1.4.6 统一主题：明暗自适应系统外观（深色保持黑曜石暗色玻璃底 #121214，浅色呈干净白/浅灰底）+ 珠宝切面深红宝石（Faceted Ruby）组件语言。
 // 质感唯一锚点 = AppIcon-1024.png：深红通透、斜角切面高光、克制内发光、边缘一线亮、阴影收敛；次要元素退回干净玻璃。
@@ -408,6 +409,92 @@ struct RDSafeAreaProbe: View {
 enum RDLayoutInsets {
     static func horizontal(in geo: GeometryProxy, gutter: CGFloat = RD.Space.gutter) -> (leading: CGFloat, trailing: CGFloat) {
         (leading: gutter, trailing: gutter)
+    }
+}
+
+/// 滚动边缘状态跟踪器（引用类型，不参与 SwiftUI 状态更新）。
+/// 逐帧滚动回调只写这里的字段，不触发整页 body 重算；页面仅在跨过吸顶阈值时更新 Bool 状态。
+final class RDScrollTracker {
+    // 纵向吸顶
+    private var baseY: CGFloat?
+    private var crossedTopBar = false
+
+    // 横向片单边缘回弹
+    private var shelfBaseX: CGFloat?
+    private var didBounceShelfEdge = false
+
+    // Top 10 榜单吸附、速度与边缘回弹
+    private var topRankBaseX: CGFloat?
+    private var topRankContentWidth: CGFloat = 0
+    private var lastSnapBucket = -1
+    private var lastOffsetX: CGFloat = 0
+    private var lastSampleTime: TimeInterval = 0
+    private var didBounceTopRankEdge = false
+
+    /// 纵向滚动：返回是否越过吸顶阈值（offset > 28）以及是否刚进入越界态。
+    func updateVertical(_ minY: CGFloat) -> (crossed: Bool, entered: Bool) {
+        guard minY.isFinite else { return (crossedTopBar, false) }
+        if baseY == nil { baseY = minY }
+        let offset = (baseY ?? minY) - minY
+        let crossed = offset > 28
+        if crossed != crossedTopBar {
+            crossedTopBar = crossed
+            return (crossed, crossed)
+        }
+        return (crossed, false)
+    }
+
+    /// 普通横向片单：滑到左边缘外时返回 true（仅首次触发一次）。
+    func updateShelfEdge(_ minX: CGFloat) -> Bool {
+        guard minX.isFinite else { return false }
+        if shelfBaseX == nil { shelfBaseX = minX }
+        let x = (shelfBaseX ?? minX) - minX
+        if x < -14 {
+            if !didBounceShelfEdge {
+                didBounceShelfEdge = true
+                return true
+            }
+        } else {
+            didBounceShelfEdge = false
+        }
+        return false
+    }
+
+    /// 横向片单内容宽度（仅布局变化时更新，不触发视图重算）。
+    func updateTopRankContentWidth(_ width: CGFloat) {
+        guard width.isFinite, width > 0 else { return }
+        topRankContentWidth = width
+    }
+
+    /// Top 10 榜单：按滚动速度返回吸附触感速度，两端越界返回回弹事件。
+    func updateTopRank(_ minX: CGFloat, viewportWidth: CGFloat) -> (snapVelocity: Double?, edgeBounce: Bool) {
+        guard minX.isFinite else { return (nil, false) }
+        if topRankBaseX == nil { topRankBaseX = minX }
+        let x = (topRankBaseX ?? minX) - minX
+        let maxX = max(0, topRankContentWidth - viewportWidth)
+        let now = CACurrentMediaTime()
+        let dt = max(now - lastSampleTime, 0.016)
+        let velocity = Double(x - lastOffsetX) / dt
+        lastOffsetX = x
+        lastSampleTime = now
+
+        var snapVelocity: Double?
+        let bucket = Int(max(0, x) / 145)
+        if bucket != lastSnapBucket {
+            lastSnapBucket = bucket
+            snapVelocity = velocity
+        }
+        let pastEdge = x < -14 || (maxX > 20 && x > maxX + 14)
+        var edgeBounce = false
+        if pastEdge {
+            if !didBounceTopRankEdge {
+                didBounceTopRankEdge = true
+                edgeBounce = true
+            }
+        } else {
+            didBounceTopRankEdge = false
+        }
+        return (snapVelocity, edgeBounce)
     }
 }
 

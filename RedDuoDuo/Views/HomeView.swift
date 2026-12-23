@@ -26,18 +26,11 @@ struct HomeView: View {
     @State private var selectedTag: String? = nil
     @State private var heroIndexOffset: Int = 0
     @State private var safeInsets = RDScreenMetrics.keyWindowSafeAreaInsets
-    @State private var scrollOffset: CGFloat = 0
-    @State private var scrollBaseY: CGFloat?
-    @State private var wasScrolledPastTopBar = false
-    @State private var bingeShelfBaseX: CGFloat?
-    @State private var topRankBaseX: CGFloat?
-    @State private var topRankContentWidth: CGFloat = 0
+    @State private var scrolledPastTopBar = false
+    @State private var scrollTracker = RDScrollTracker()
+    @State private var shelfTracker = RDScrollTracker()
+    @State private var topRankTracker = RDScrollTracker()
     @State private var didFireFeedEndHaptic = false
-    @State private var lastTopRankSnapBucket = -1
-    @State private var lastTopRankOffset: CGFloat = 0
-    @State private var lastTopRankSampleTime: TimeInterval = 0
-    @State private var didBounceEdge = false
-    @State private var didBounceTopRankEdge = false
 
     private struct ResumeTarget: Identifiable {
         let id = UUID()
@@ -141,16 +134,9 @@ struct HomeView: View {
                             }
                             .coordinateSpace(name: "home-scroll")
                             .onPreferenceChange(RDScrollOffsetYKey.self) { minY in
-                                guard minY.isFinite else { return }
-                                let base = scrollBaseY ?? minY
-                                if scrollBaseY == nil { scrollBaseY = minY }
-                                let offset = base - minY
-                                scrollOffset = offset
-                                let crossed = offset > 28
-                                if crossed && !wasScrolledPastTopBar {
-                                    RDHaptics.shared.playStickyBarCrossed()
-                                }
-                                wasScrolledPastTopBar = crossed
+                                let e = scrollTracker.updateVertical(minY)
+                                if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
+                                if e.entered { RDHaptics.shared.playStickyBarCrossed() }
                             }
                             .refreshable {
                                 RDHaptics.shared.playPullRefreshTriggered()
@@ -209,7 +195,7 @@ struct HomeView: View {
     // MARK: 顶栏（安全区自适应 + 随滚动渐入磨砂黑底）
 
     private func topBar(wide: Bool, leadingPad: CGFloat, trailingPad: CGFloat) -> some View {
-        let scrolled = scrollOffset > 28
+        let scrolled = scrolledPastTopBar
         return HStack(spacing: 8) {
             HStack(spacing: 9) {
                 RDGemPlayMark(size: 28)
@@ -652,18 +638,7 @@ struct HomeView: View {
             }
             .coordinateSpace(name: "home-binge-shelf")
             .onPreferenceChange(RDScrollOffsetXKey.self) { minX in
-                guard minX.isFinite else { return }
-                let base = bingeShelfBaseX ?? minX
-                if bingeShelfBaseX == nil { bingeShelfBaseX = minX }
-                let x = base - minX
-                if x < -14 {
-                    if !didBounceEdge {
-                        didBounceEdge = true
-                        RDHaptics.shared.playShelfEdgeBounce()
-                    }
-                } else {
-                    didBounceEdge = false
-                }
+                if shelfTracker.updateShelfEdge(minX) { RDHaptics.shared.playShelfEdgeBounce() }
             }
         }
         .accessibilityIdentifier("continue-watching-section")
@@ -786,34 +761,12 @@ struct HomeView: View {
             }
             .coordinateSpace(name: "home-top-rank")
             .onPreferenceChange(RDScrollContentWidthKey.self) { width in
-                topRankContentWidth = width
+                topRankTracker.updateTopRankContentWidth(width)
             }
             .onPreferenceChange(RDScrollOffsetXKey.self) { minX in
-                guard minX.isFinite else { return }
-                let base = topRankBaseX ?? minX
-                if topRankBaseX == nil { topRankBaseX = minX }
-                let x = base - minX
-                let maxX = max(0, topRankContentWidth - viewportWidth)
-                let now = CACurrentMediaTime()
-                let dt = max(now - lastTopRankSampleTime, 0.016)
-                let velocity = Double(x - lastTopRankOffset) / dt
-                lastTopRankOffset = x
-                lastTopRankSampleTime = now
-
-                let bucket = Int(max(0, x) / 145)
-                if bucket != lastTopRankSnapBucket {
-                    lastTopRankSnapBucket = bucket
-                    RDHaptics.shared.playTopRankSnap(velocity: velocity)
-                }
-                let pastEdge = x < -14 || (maxX > 20 && x > maxX + 14)
-                if pastEdge {
-                    if !didBounceTopRankEdge {
-                        didBounceTopRankEdge = true
-                        RDHaptics.shared.playShelfEdgeBounce()
-                    }
-                } else {
-                    didBounceTopRankEdge = false
-                }
+                let e = topRankTracker.updateTopRank(minX, viewportWidth: viewportWidth)
+                if let v = e.snapVelocity { RDHaptics.shared.playTopRankSnap(velocity: v) }
+                if e.edgeBounce { RDHaptics.shared.playShelfEdgeBounce() }
             }
         }
     }

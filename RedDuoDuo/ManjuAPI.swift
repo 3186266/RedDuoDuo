@@ -1383,8 +1383,16 @@ actor ManjuAPI {
                         }
 
                         if summary.skippedVC2 > 0 {
-                            AppLog.write("PLAY unsupported vid=\(vid) reason=bytevc2_only skip_vc2=\(summary.skippedVC2) skip_key=\(summary.skippedKey)")
-                            throw UnsupportedStreamError(message: "该集仅提供 bytevc2 (bvc2) 编码流，当前播放器暂不支持解码")
+                            AppLog.write("PLAY unsupported vid=\(vid) reason=bytevc2_only skip_vc2=\(summary.skippedVC2) skip_key=\(summary.skippedKey) fallback_api=\(summary.fallbackAPI == nil ? 0 : 1)")
+                            if let fallback = summary.fallbackAPI,
+                               let negotiated = await negotiateCompatibleStreams(
+                                   fallbackURL: fallback, vid: vid, seriesID: seriesID, identity: id
+                               ) {
+                                AppLog.write("PLAY negotiated vid=\(vid) candidates=\(negotiated.count) first=\(negotiated[0].info.definition):\(negotiated[0].info.codec)")
+                                consecutiveRegistrations = 0
+                                return negotiated.map(\.info)
+                            }
+                            throw UnsupportedStreamError(message: "该集仅提供 bytevc2 (bvc2) 编码流，兼容转码协商未返回可播流")
                         }
                     } else if let fallback = SeriesParser.firstMainURL(in: json) {
                         AppLog.write("PLAY fallback main_url (stream metadata unavailable) vid=\(vid)")

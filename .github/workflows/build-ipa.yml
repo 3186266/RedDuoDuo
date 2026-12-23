@@ -65,7 +65,7 @@ jobs:
 
       - name: 下载 MobileVLCKit
         shell: bash
-        run: ./scripts/fetch-vlckit.sh
+        run: sh ./scripts/fetch-vlckit.sh
 
       - name: 生成 Xcode 工程
         shell: bash

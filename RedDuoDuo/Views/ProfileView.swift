@@ -91,13 +91,13 @@ struct ProfileView: View {
                                 .padding(.trailing, trailingPad)
                                 .padding(.bottom, RD.Space.xl)
                                 .frame(width: fullWidth, alignment: .leading)
-                                .background(RDVerticalScrollOffsetProbe(space: "profile-scroll"))
-                            }
-                            .coordinateSpace(name: "profile-scroll")
-                            .onPreferenceChange(RDScrollOffsetYKey.self) { minY in
-                                let e = scrollTracker.updateVertical(minY)
-                                if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
-                                if e.entered { RDHaptics.shared.playStickyBarCrossed() }
+                                .background(
+                                    RDScrollObserver(axis: .vertical) { metrics in
+                                        let e = scrollTracker.updateVerticalOffset(metrics.offset)
+                                        if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
+                                        if e.entered { RDHaptics.shared.playStickyBarCrossed() }
+                                    }
+                                )
                             }
                             .refreshable {
                                 RDHaptics.shared.playPullRefreshTriggered()

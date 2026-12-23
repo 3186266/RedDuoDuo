@@ -479,6 +479,291 @@ actor ManjuAPI {
         return .waiting
     }
 
+    // MARK: - 官方网页扫码登录（hongguoduanju.com，绕过新设备上行短信）
+
+    private let webBase = "https://hongguoduanju.com"
+    private let webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private static let webAuthCookieNames: Set<String> = [
+        "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "uid_tt", "uid_tt_ss",
+        "tt_sessionid", "sid_ucp_v1", "ssid_ucp_v1", "passport_auth_status", "passport_auth_status_ss",
+    ]
+
+    private struct WebQRState {
+        var token: String
+        var cookies: [String: String]
+        var expiresAt: Date
+        var xTTToken: String
+    }
+
+    private var webQRState: WebQRState?
+    private var webURLSessionStorage: URLSession?
+
+    private func webURLSession() -> URLSession {
+        if let existing = webURLSessionStorage { return existing }
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 30
+        cfg.waitsForConnectivity = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        cfg.httpAdditionalHeaders = ["Accept-Encoding": "gzip"]
+        let s = URLSession(configuration: cfg, delegate: RDNoRedirectDelegate(), delegateQueue: nil)
+        webURLSessionStorage = s
+        return s
+    }
+
+    private static func cookieHeader(_ cookies: [String: String]) -> String {
+        cookies.keys.sorted().compactMap { k -> String? in
+            guard let v = cookies[k], !v.isEmpty else { return nil }
+            return "\(k)=\(v)"
+        }.joined(separator: "; ")
+    }
+
+    private func webPassportRequest(
+        path: String,
+        query: [(String, String)],
+        cookies: [String: String]
+    ) throws -> URLRequest {
+        var pairs: [(String, String)] = [
+            ("aid", "513755"),
+            ("passport_jssdk_version", "3.4.10"),
+            ("passport_jssdk_type", "normal"),
+            ("account_sdk_source", "web"),
+            ("is_from_ttaccountsdk", "1"),
+            ("language", "zh"),
+        ]
+        pairs += query
+        guard var comp = URLComponents(string: webBase + path) else {
+            throw ManjuError.decoding("官网登录 URL")
+        }
+        comp.queryItems = pairs.map { URLQueryItem(name: $0.0, value: $0.1) }
+        guard let url = comp.url else { throw ManjuError.decoding("官网登录 query") }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(webUA, forHTTPHeaderField: "User-Agent")
+        req.setValue(webBase + "/", forHTTPHeaderField: "Referer")
+        req.setValue(webBase, forHTTPHeaderField: "Origin")
+        req.setValue("application/json, text/javascript", forHTTPHeaderField: "Accept")
+        let cookieStr = Self.cookieHeader(cookies)
+        if !cookieStr.isEmpty { req.setValue(cookieStr, forHTTPHeaderField: "Cookie") }
+        if let csrf = cookies["passport_csrf_token"], !csrf.isEmpty {
+            req.setValue(csrf, forHTTPHeaderField: "x-tt-passport-csrf-token")
+        }
+        return req
+    }
+
+    /// 发送官网请求并吸收 Set-Cookie 与 x-tt-token（不自动跟随重定向）。
+    private func webSend(
+        _ request: URLRequest,
+        cookies: [String: String],
+        token: String
+    ) async throws -> (data: Data, response: HTTPURLResponse, cookies: [String: String], token: String) {
+        let (data, response) = try await webURLSession().data(for: request)
+        guard let http = response as? HTTPURLResponse, let url = request.url else {
+            throw ManjuError.emptyResponse("官网登录")
+        }
+        var merged = cookies
+        let setCookies = Self.parseSetCookiePairs(from: http, url: url)
+        for (k, v) in setCookies where !v.isEmpty { merged[k] = v }
+        var outToken = token
+        if let t = http.value(forHTTPHeaderField: "x-tt-token"), !t.isEmpty { outToken = t }
+        return (data, http, merged, outToken)
+    }
+
+    func startWebQRLogin() async throws -> QRLoginTicket {
+        var cookies: [String: String] = [:]
+        var token = ""
+        let req = try webPassportRequest(path: "/passport/web/get_qrcode/", query: [("next", webBase + "/")], cookies: cookies)
+        let sent = try await webSend(req, cookies: cookies, token: token)
+        let data = sent.data
+        let http = sent.response
+        cookies = sent.cookies
+        token = sent.token
+        AppLog.write("WEB_QR get_qrcode status=\(http.statusCode) bytes=\(data.count) cookies=\(cookies.count)")
+        guard http.statusCode == 200 else {
+            throw ManjuError.badHTTP(http.statusCode, "")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ManjuError.decoding("官网二维码响应")
+        }
+        let inner = json["data"] as? [String: Any] ?? [:]
+        let message = JSONValue.string(json["message"]) ?? ""
+        let code = JSONValue.int(inner["error_code"]) ?? JSONValue.int(json["error_code"]) ?? 0
+        guard message == "success", code == 0 else {
+            let desc = JSONValue.string(inner["description"]) ?? (message.isEmpty ? "获取官网二维码失败" : message)
+            throw ManjuError.passportError(code: code, message: desc, raw: "")
+        }
+        guard let qrToken = JSONValue.string(inner["token"]), !qrToken.isEmpty,
+              let qrRaw = JSONValue.string(inner["qrcode"]), !qrRaw.isEmpty else {
+            throw ManjuError.decoding("官网二维码字段缺失")
+        }
+        let encoded = (qrRaw.components(separatedBy: "base64,").last ?? qrRaw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let imageData = Data(base64Encoded: encoded, options: [.ignoreUnknownCharacters]),
+              imageData.count > 8 else {
+            throw ManjuError.decoding("二维码图片解码失败")
+        }
+        let rawExpire = Double(JSONValue.int(inner["expire_time"]) ?? 180)
+        let remaining = rawExpire > 1_000_000_000
+            ? rawExpire - Date().timeIntervalSince1970
+            : rawExpire
+        let expiresIn = Int(max(0, min(600, remaining)))
+        webQRState = WebQRState(token: qrToken, cookies: cookies,
+                                expiresAt: Date().addingTimeInterval(TimeInterval(expiresIn)),
+                                xTTToken: token)
+        AppLog.write("WEB_QR ready expiresIn=\(expiresIn) imageBytes=\(imageData.count) has_csrf=\(cookies["passport_csrf_token"] != nil)")
+        return QRLoginTicket(token: qrToken, imageData: imageData, expiresIn: expiresIn,
+                             qrIndexURL: JSONValue.string(inner["qrcode_index_url"]) ?? "")
+    }
+
+    func pollWebQRLogin(ticket: QRLoginTicket) async throws -> QRLoginPollResult {
+        guard var state = webQRState, state.token == ticket.token else { return .expired }
+        if Date() >= state.expiresAt {
+            webQRState = nil
+            return .expired
+        }
+        let req = try webPassportRequest(
+            path: "/passport/web/check_qrconnect/",
+            query: [("next", webBase + "/"), ("token", ticket.token)],
+            cookies: state.cookies
+        )
+        let sent = try await webSend(req, cookies: state.cookies, token: state.xTTToken)
+        state.cookies = sent.cookies
+        state.xTTToken = sent.token
+        webQRState = state
+        let data = sent.data
+        let http = sent.response
+        guard http.statusCode == 200 else {
+            throw ManjuError.badHTTP(http.statusCode, "")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ManjuError.decoding("扫码状态响应")
+        }
+        let inner = json["data"] as? [String: Any] ?? [:]
+        let message = JSONValue.string(json["message"]) ?? ""
+        let code = JSONValue.int(inner["error_code"]) ?? JSONValue.int(json["error_code"]) ?? 0
+        if code == 2035 {
+            webQRState = nil
+            return .expired
+        }
+        guard message == "success", code == 0 else {
+            if message.contains("过期") {
+                webQRState = nil
+                return .expired
+            }
+            let desc = JSONValue.string(inner["description"]) ?? (message.isEmpty ? "扫码状态查询失败" : message)
+            throw ManjuError.passportError(code: code, message: desc, raw: "")
+        }
+        let status = (JSONValue.string(inner["status"]) ?? "").lowercased()
+        switch status {
+        case "", "1", "new", "pending":
+            return .pending(scanned: false)
+        case "2", "scanned":
+            return .pending(scanned: true)
+        case "3", "confirmed":
+            let redirect = JSONValue.string(inner["redirect_url"]) ?? ""
+            let result = try await finishWebQRLogin(state: &state, redirect: redirect)
+            if case .pending = result { webQRState = state }
+            return result
+        case "4", "5", "cancelled", "canceled", "expired":
+            webQRState = nil
+            return .expired
+        default:
+            return .pending(scanned: false)
+        }
+    }
+
+    func cancelWebQRLogin() {
+        webQRState = nil
+    }
+
+    private func finishWebQRLogin(state: inout WebQRState, redirect: String) async throws -> QRLoginPollResult {
+        if !redirect.isEmpty {
+            guard let base = URL(string: webBase + "/"),
+                  var url = URL(string: redirect, relativeTo: base)?.absoluteURL else {
+                throw ManjuError.decoding("扫码确认地址无效")
+            }
+            var hops = 0
+            while hops < 6 {
+                guard url.scheme?.lowercased() == "https", url.host == "hongguoduanju.com" else {
+                    throw ManjuError.decoding("扫码确认跳转站点不受支持")
+                }
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.setValue(webUA, forHTTPHeaderField: "User-Agent")
+                req.setValue(webBase + "/", forHTTPHeaderField: "Referer")
+                let cookieStr = Self.cookieHeader(state.cookies)
+                if !cookieStr.isEmpty { req.setValue(cookieStr, forHTTPHeaderField: "Cookie") }
+                let sent = try await webSend(req, cookies: state.cookies, token: state.xTTToken)
+                state.cookies = sent.cookies
+                state.xTTToken = sent.token
+                let http = sent.response
+                switch http.statusCode {
+                case 200, 204:
+                    hops = 6
+                case 301, 302, 303, 307, 308:
+                    guard let location = http.value(forHTTPHeaderField: "Location"),
+                          let next = URL(string: location, relativeTo: url)?.absoluteURL else {
+                        throw ManjuError.decoding("扫码确认跳转缺失")
+                    }
+                    url = next
+                    hops += 1
+                default:
+                    throw ManjuError.badHTTP(http.statusCode, "")
+                }
+            }
+        }
+
+        let hasSession = !(state.cookies["sessionid"] ?? "").isEmpty
+            || !(state.cookies["sessionid_ss"] ?? "").isEmpty
+            || !(state.cookies["sid_tt"] ?? "").isEmpty
+        guard hasSession else {
+            AppLog.write("WEB_QR confirmed but session cookie missing")
+            return .pending(scanned: true)
+        }
+
+        let infoReq = try webPassportRequest(path: "/passport/account/info/v2/", query: [], cookies: state.cookies)
+        let infoSent = try await webSend(infoReq, cookies: state.cookies, token: state.xTTToken)
+        state.cookies = infoSent.cookies
+        state.xTTToken = infoSent.token
+        let infoData = infoSent.data
+        let infoHTTP = infoSent.response
+        guard infoHTTP.statusCode == 200 else {
+            throw ManjuError.badHTTP(infoHTTP.statusCode, "")
+        }
+        guard let infoJSON = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any] else {
+            throw ManjuError.decoding("官网账号信息响应")
+        }
+        let infoInner = infoJSON["data"] as? [String: Any] ?? [:]
+        let infoMessage = JSONValue.string(infoJSON["message"]) ?? ""
+        let infoCode = JSONValue.int(infoInner["error_code"]) ?? JSONValue.int(infoJSON["error_code"]) ?? 0
+        guard infoMessage == "success", infoCode == 0 else {
+            let desc = JSONValue.string(infoInner["description"]) ?? (infoMessage.isEmpty ? "官网账号校验失败" : infoMessage)
+            throw ManjuError.passportError(code: infoCode, message: desc, raw: "")
+        }
+        let user = Self.parsePassportUser(json: infoJSON, fallbackMobile: "")
+        guard !user.userID.isEmpty, user.userID.allSatisfy({ $0.isNumber }), user.userID.contains(where: { $0 != "0" }) else {
+            throw ManjuError.decoding("官网账号校验失败：缺少用户 ID")
+        }
+
+        let authCookies = state.cookies.filter { Self.webAuthCookieNames.contains($0.key) && !$0.value.isEmpty }
+        guard !(authCookies["sessionid"] ?? "").isEmpty
+            || !(authCookies["sessionid_ss"] ?? "").isEmpty
+            || !(authCookies["sid_tt"] ?? "").isEmpty else {
+            throw ManjuError.decoding("官网登录态不完整")
+        }
+        let session = AuthSession(
+            user: user,
+            cookies: authCookies,
+            xTTToken: state.xTTToken,
+            loggedInAt: Date().timeIntervalSince1970,
+            expiresAt: Self.parseSidGuardExpiry(authCookies["sid_guard"])
+        )
+        webQRState = nil
+        AppLog.write("WEB_QR success cookies=\(authCookies.count) has_token=\(!state.xTTToken.isEmpty)")
+        return .confirmed(session)
+    }
+
     // MARK: - 登录后收益端点（user/info, read_history, bookshelf）
 
     func fetchUserInfo() async throws -> PassportUser {
@@ -1786,5 +2071,19 @@ actor ManjuAPI {
         var s = String(Int.random(in: 1...9))
         for _ in 1..<count { s.append(String(Int.random(in: 0...9))) }
         return s
+    }
+}
+
+
+/// 禁用 URLSession 自动跟随重定向，便于逐跳捕获 Set-Cookie / x-tt-token。
+private final class RDNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }

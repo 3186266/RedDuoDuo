@@ -248,6 +248,20 @@ enum UpsmsPollResult {
     case registered(newMfaToken: String)
 }
 
+/// 官网扫码登录的一次性票据：二维码图片由 `imageData` 直接渲染，`token` 用于轮询。
+struct QRLoginTicket: Equatable {
+    let token: String
+    let imageData: Data
+    let expiresIn: Int
+    let qrIndexURL: String
+}
+
+enum QRLoginPollResult {
+    case pending(scanned: Bool)
+    case expired
+    case confirmed(AuthSession)
+}
+
 struct AuthSession: Codable, Equatable {
     var user: PassportUser
     var cookies: [String: String]

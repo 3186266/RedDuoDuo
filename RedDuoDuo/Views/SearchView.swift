@@ -58,13 +58,13 @@ struct SearchView: View {
                                 .padding(.top, topClearance)
                                 .padding(.bottom, RD.Space.xl)
                                 .frame(width: fullWidth, alignment: .leading)
-                                .background(RDVerticalScrollOffsetProbe(space: "search-scroll"))
-                            }
-                            .coordinateSpace(name: "search-scroll")
-                            .onPreferenceChange(RDScrollOffsetYKey.self) { minY in
-                                let e = scrollTracker.updateVertical(minY)
-                                if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
-                                if e.entered { RDHaptics.shared.playStickyBarCrossed() }
+                                .background(
+                                    RDScrollObserver(axis: .vertical) { metrics in
+                                        let e = scrollTracker.updateVerticalOffset(metrics.offset)
+                                        if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
+                                        if e.entered { RDHaptics.shared.playStickyBarCrossed() }
+                                    }
+                                )
                             }
                             .onReceive(NotificationCenter.default.publisher(for: .rdScrollToTop)) { note in
                                 if let tab = note.object as? Int, tab == 2 {

@@ -130,13 +130,13 @@ struct HomeView: View {
                                     }
                                 }
                                 .frame(width: fullWidth, alignment: .leading)
-                                .background(RDVerticalScrollOffsetProbe(space: "home-scroll"))
-                            }
-                            .coordinateSpace(name: "home-scroll")
-                            .onPreferenceChange(RDScrollOffsetYKey.self) { minY in
-                                let e = scrollTracker.updateVertical(minY)
-                                if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
-                                if e.entered { RDHaptics.shared.playStickyBarCrossed() }
+                                .background(
+                                    RDScrollObserver(axis: .vertical) { metrics in
+                                        let e = scrollTracker.updateVerticalOffset(metrics.offset)
+                                        if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
+                                        if e.entered { RDHaptics.shared.playStickyBarCrossed() }
+                                    }
+                                )
                             }
                             .refreshable {
                                 RDHaptics.shared.playPullRefreshTriggered()
@@ -634,11 +634,11 @@ struct HomeView: View {
                 }
                 .padding(.leading, leadingPad)
                 .padding(.trailing, trailingPad)
-                .background(RDHorizontalScrollProbe(space: "home-binge-shelf"))
-            }
-            .coordinateSpace(name: "home-binge-shelf")
-            .onPreferenceChange(RDScrollOffsetXKey.self) { minX in
-                if shelfTracker.updateShelfEdge(minX) { RDHaptics.shared.playShelfEdgeBounce() }
+                .background(
+                    RDScrollObserver(axis: .horizontal) { metrics in
+                        if shelfTracker.updateShelfOffset(metrics.offset) { RDHaptics.shared.playShelfEdgeBounce() }
+                    }
+                )
             }
         }
         .accessibilityIdentifier("continue-watching-section")
@@ -757,16 +757,16 @@ struct HomeView: View {
                 }
                 .padding(.leading, leadingPad)
                 .padding(.trailing, trailingPad)
-                .background(RDHorizontalScrollProbe(space: "home-top-rank", reportsWidth: true))
-            }
-            .coordinateSpace(name: "home-top-rank")
-            .onPreferenceChange(RDScrollContentWidthKey.self) { width in
-                topRankTracker.updateTopRankContentWidth(width)
-            }
-            .onPreferenceChange(RDScrollOffsetXKey.self) { minX in
-                let e = topRankTracker.updateTopRank(minX, viewportWidth: viewportWidth)
-                if let v = e.snapVelocity { RDHaptics.shared.playTopRankSnap(velocity: v) }
-                if e.edgeBounce { RDHaptics.shared.playShelfEdgeBounce() }
+                .background(
+                    RDScrollObserver(axis: .horizontal) { metrics in
+                        let e = topRankTracker.updateTopRank(
+                            offsetX: metrics.offset,
+                            maxX: max(0, metrics.contentLength - metrics.viewportLength)
+                        )
+                        if let v = e.snapVelocity { RDHaptics.shared.playTopRankSnap(velocity: v) }
+                        if e.edgeBounce { RDHaptics.shared.playShelfEdgeBounce() }
+                    }
+                )
             }
         }
     }

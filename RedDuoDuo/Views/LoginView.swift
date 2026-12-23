@@ -21,6 +21,21 @@ struct LoginView: View {
     @State private var mfaPollHint = "请先按上方步骤发送短信，然后点击「已发送，继续验证」"
     @State private var copiedHint: String?
 
+    // 官方扫码登录（hongguoduanju.com），默认方式，绕过新设备上行短信
+    private enum LoginMethod: String, CaseIterable, Identifiable {
+        case qr
+        case sms
+        var id: String { rawValue }
+        var title: String { self == .qr ? "扫码登录" : "短信登录" }
+    }
+    @State private var loginMethod: LoginMethod = .qr
+    @State private var qrTicket: QRLoginTicket?
+    @State private var qrLoading = false
+    @State private var qrScanned = false
+    @State private var qrStatus = "正在获取官方二维码…"
+    @State private var qrIsError = false
+    @State private var qrPollTask: Task<Void, Never>?
+
     private var accent: Color { RD.Palette.accent }
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -41,7 +56,12 @@ struct LoginView: View {
                         if let mfa = mfaContext {
                             mfaGuidanceCard(mfa)
                         } else {
-                            formCard
+                            methodPicker
+                            if loginMethod == .qr {
+                                qrLoginCard
+                            } else {
+                                formCard
+                            }
                         }
                         if let statusMessage {
                             statusBanner(statusMessage, isError: isError)
@@ -59,6 +79,8 @@ struct LoginView: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("关闭") {
                         mfaPollTask?.cancel()
+                        qrPollTask?.cancel()
+                        Task { await auth.cancelQRLogin() }
                         dismiss()
                     }
                     .foregroundStyle(RD.Palette.textPrimary.opacity(0.85))
@@ -67,8 +89,15 @@ struct LoginView: View {
             .onReceive(timer) { _ in
                 if countdown > 0 { countdown -= 1 }
             }
+            .onAppear {
+                if loginMethod == .qr, qrTicket == nil, !qrLoading {
+                    beginQRLogin()
+                }
+            }
             .onDisappear {
                 mfaPollTask?.cancel()
+                qrPollTask?.cancel()
+                Task { await auth.cancelQRLogin() }
             }
         }
     }
@@ -81,15 +110,131 @@ struct LoginView: View {
                     .font(.system(size: 28, weight: .black))
                     .foregroundStyle(RD.Palette.textPrimary)
             }
-            Text("红果账号短信登录")
+            Text("红果账号登录")
                 .font(RD.Font.display)
                 .foregroundStyle(RD.Palette.textPrimary)
-            Text("账号凭据仅保存在本机，绑定当前设备身份")
+            Text("推荐官方扫码登录，无需发送上行短信；凭据仅保存在本机")
                 .font(RD.Font.body)
                 .foregroundStyle(RD.Palette.textSecondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, RD.Space.md)
+    }
+
+    private var methodPicker: some View {
+        Picker("登录方式", selection: $loginMethod) {
+            ForEach(LoginMethod.allCases) { method in
+                Text(method.title).tag(method)
+            }
+        }
+        .pickerStyle(.segmented)
+        .onChange(of: loginMethod) { newValue in
+            guard mfaContext == nil else { return }
+            if newValue == .qr {
+                if qrTicket == nil, !qrLoading { beginQRLogin() }
+            } else {
+                qrPollTask?.cancel()
+                qrLoading = false
+                qrTicket = nil
+                qrScanned = false
+                Task { await auth.cancelQRLogin() }
+            }
+        }
+        .accessibilityIdentifier("login-method-picker")
+    }
+
+    private var qrLoginCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "qrcode.viewfinder")
+                    .font(.title3)
+                    .foregroundStyle(RD.Palette.accent)
+                Text("官方扫码登录")
+                    .font(.headline)
+                    .foregroundStyle(RD.Palette.textPrimary)
+                Spacer()
+                if let ticket = qrTicket {
+                    Text("约 \(ticket.expiresIn)s 有效")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(RD.Palette.textTertiary)
+                }
+            }
+
+            Text("使用已登录红果/抖音账号的手机扫描下方二维码，并在手机上确认登录。此方式直接走红果官网授权，不需要发送上行短信。")
+                .font(.footnote)
+                .foregroundStyle(RD.Palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ZStack {
+                RoundedRectangle(cornerRadius: RD.Radius.control, style: .continuous)
+                    .fill(Color.white)
+                if let ticket = qrTicket, let image = UIImage(data: ticket.imageData) {
+                    Image(uiImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(10)
+                        .accessibilityIdentifier("login-qr-image")
+                } else if qrLoading {
+                    ProgressView()
+                        .tint(RD.Palette.textSecondary)
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: "qrcode")
+                            .font(.system(size: 42, weight: .light))
+                            .foregroundStyle(RD.Palette.textTertiary)
+                        Text("二维码已失效")
+                            .font(.caption)
+                            .foregroundStyle(RD.Palette.textTertiary)
+                    }
+                }
+            }
+            .frame(width: 220, height: 220)
+            .frame(maxWidth: .infinity)
+            .overlay(
+                RoundedRectangle(cornerRadius: RD.Radius.control, style: .continuous)
+                    .strokeBorder(RD.Palette.hairline, lineWidth: 0.75)
+            )
+
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: qrIsError ? "exclamationmark.circle.fill" : (qrScanned ? "checkmark.circle.fill" : "qrcode"))
+                    .foregroundStyle(qrIsError ? RD.Palette.warning : (qrScanned ? RD.Palette.success : RD.Palette.textSecondary))
+                Text(qrStatus)
+                    .font(.footnote)
+                    .foregroundStyle(RD.Palette.textPrimary.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("login-qr-status")
+                Spacer()
+            }
+
+            Button {
+                RDHaptics.shared.playGlassTap()
+                beginQRLogin()
+            } label: {
+                HStack(spacing: 8) {
+                    Spacer()
+                    if qrLoading {
+                        ProgressView().controlSize(.small).tint(RD.Palette.textSecondary)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    Text(qrLoading ? "正在获取二维码…" : "刷新二维码")
+                        .font(.subheadline.bold())
+                    Spacer()
+                }
+                .padding(.vertical, 11)
+                .background(RD.Palette.surfaceRaised, in: RoundedRectangle(cornerRadius: RD.Radius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: RD.Radius.control, style: .continuous)
+                        .strokeBorder(RD.Gem.cardBorderGradient, lineWidth: 0.75)
+                )
+                .foregroundStyle(RD.Palette.textPrimary)
+            }
+            .disabled(qrLoading)
+            .accessibilityIdentifier("login-qr-refresh-button")
+        }
+        .padding(RD.Space.lg)
+        .rdCard()
     }
 
     private var formCard: some View {
@@ -382,7 +527,9 @@ struct LoginView: View {
                 .font(.caption.bold())
                 .foregroundStyle(RD.Palette.textSecondary)
             Text("• 游客状态下仍可正常浏览与播放；登录后可同步红果账号个性化推荐、云端观看记录与收藏。")
-            Text("• 认证服务直连 security.snssdk.com，并使用本机固定设备身份完成签名。")
+            Text("• 扫码登录走红果官网 passport 通道（hongguoduanju.com），用已登录红果/抖音 App 的手机扫码确认，无需发送上行短信。")
+            Text("• 短信登录为备选方案（security.snssdk.com）；若服务端判定新设备，仍可能触发 2046 上行短信验证。")
+            Text("• 登录凭据（Cookie / x-tt-token）仅保存在本机 Keychain。")
         }
         .font(.caption2)
         .foregroundStyle(RD.Palette.textTertiary)
@@ -409,6 +556,78 @@ struct LoginView: View {
         let encodedBody = body.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? body
         if let url = URL(string: "sms:\(number)&body=\(encodedBody)") {
             UIApplication.shared.open(url)
+        }
+    }
+
+    private func beginQRLogin() {
+        qrPollTask?.cancel()
+        qrLoading = true
+        qrTicket = nil
+        qrScanned = false
+        qrIsError = false
+        qrStatus = "正在获取官方二维码…"
+
+        qrPollTask = Task { @MainActor in
+            do {
+                let ticket = try await auth.startQRLogin()
+                if Task.isCancelled { return }
+                qrTicket = ticket
+                qrLoading = false
+                qrIsError = false
+                qrStatus = "请使用已登录红果/抖音账号的手机扫码"
+                AppLog.write("LOGIN QR ticket ready expiresIn=\(ticket.expiresIn)")
+
+                var failures = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    if Task.isCancelled { return }
+                    do {
+                        let result = try await auth.pollQRLogin(ticket: ticket)
+                        if Task.isCancelled { return }
+                        switch result {
+                        case .pending(let scanned):
+                            failures = 0
+                            qrScanned = scanned
+                            qrIsError = false
+                            qrStatus = scanned
+                                ? "已扫码，请在手机上确认登录"
+                                : "请使用已登录红果/抖音账号的手机扫码"
+                        case .expired:
+                            qrScanned = false
+                            qrTicket = nil
+                            qrIsError = true
+                            qrStatus = "二维码已过期，请点击「刷新二维码」重新获取"
+                            Task { await auth.cancelQRLogin() }
+                            return
+                        case .confirmed(let session):
+                            qrScanned = false
+                            qrIsError = false
+                            qrStatus = "登录成功：\(session.user.displayName)"
+                            RDHaptics.shared.playMfaResult(success: true)
+                            dismiss()
+                            return
+                        }
+                    } catch {
+                        if Task.isCancelled { return }
+                        failures += 1
+                        AppLog.write("LOGIN QR poll warn count=\(failures) msg=\(error.localizedDescription)")
+                        if failures >= 3 {
+                            qrIsError = true
+                            qrStatus = "网络异常：\(error.localizedDescription)，请点击「刷新二维码」重试"
+                            return
+                        }
+                        qrIsError = false
+                        qrStatus = "网络波动，正在重试（\(failures)/3）…"
+                    }
+                }
+            } catch {
+                if Task.isCancelled { return }
+                qrLoading = false
+                qrTicket = nil
+                qrIsError = true
+                qrStatus = error.localizedDescription
+                AppLog.write("LOGIN QR start failed msg=\(error.localizedDescription)")
+            }
         }
     }
 

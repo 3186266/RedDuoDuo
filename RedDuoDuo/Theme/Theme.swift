@@ -159,6 +159,15 @@ enum RD {
             light: UIColor(red: 242/255, green: 242/255, blue: 247/255, alpha: 0.78),
             dark: UIColor(red: 24/255, green: 24/255, blue: 28/255, alpha: 0.55)
         )
+        /// iOS 16–25 无实时背景模糊时的静态玻璃渐变（避免滚动时每帧 backdrop blur）。
+        static let legacyGlassTop = rdAdaptiveColor(
+            light: UIColor(red: 250/255, green: 250/255, blue: 252/255, alpha: 0.86),
+            dark: UIColor(red: 46/255, green: 46/255, blue: 52/255, alpha: 0.82)
+        )
+        static let legacyGlassBottom = rdAdaptiveColor(
+            light: UIColor(red: 230/255, green: 230/255, blue: 237/255, alpha: 0.82),
+            dark: UIColor(red: 26/255, green: 26/255, blue: 30/255, alpha: 0.78)
+        )
         static let watchedCellFill = rdAdaptiveColor(
             light: UIColor(red: 168/255, green: 10/255, blue: 22/255, alpha: 0.10),
             dark: UIColor(red: 64/255, green: 3/255, blue: 10/255, alpha: 0.62)
@@ -416,26 +425,21 @@ enum RDLayoutInsets {
 /// 逐帧滚动回调只写这里的字段，不触发整页 body 重算；页面仅在跨过吸顶阈值时更新 Bool 状态。
 final class RDScrollTracker {
     // 纵向吸顶
-    private var baseY: CGFloat?
     private var crossedTopBar = false
 
     // 横向片单边缘回弹
-    private var shelfBaseX: CGFloat?
     private var didBounceShelfEdge = false
 
     // Top 10 榜单吸附、速度与边缘回弹
-    private var topRankBaseX: CGFloat?
-    private var topRankContentWidth: CGFloat = 0
     private var lastSnapBucket = -1
     private var lastOffsetX: CGFloat = 0
     private var lastSampleTime: TimeInterval = 0
     private var didBounceTopRankEdge = false
+    private var primed = false
 
-    /// 纵向滚动：返回是否越过吸顶阈值（offset > 28）以及是否刚进入越界态。
-    func updateVertical(_ minY: CGFloat) -> (crossed: Bool, entered: Bool) {
-        guard minY.isFinite else { return (crossedTopBar, false) }
-        if baseY == nil { baseY = minY }
-        let offset = (baseY ?? minY) - minY
+    /// 纵向滚动：contentOffset.y 超过 28pt 时触发吸顶。返回是否越过阈值以及是否刚进入越界态。
+    func updateVerticalOffset(_ offset: CGFloat) -> (crossed: Bool, entered: Bool) {
+        guard offset.isFinite else { return (crossedTopBar, false) }
         let crossed = offset > 28
         if crossed != crossedTopBar {
             crossedTopBar = crossed
@@ -444,11 +448,9 @@ final class RDScrollTracker {
         return (crossed, false)
     }
 
-    /// 普通横向片单：滑到左边缘外时返回 true（仅首次触发一次）。
-    func updateShelfEdge(_ minX: CGFloat) -> Bool {
-        guard minX.isFinite else { return false }
-        if shelfBaseX == nil { shelfBaseX = minX }
-        let x = (shelfBaseX ?? minX) - minX
+    /// 普通横向片单：contentOffset.x < -14（左侧越界回弹）时返回 true（仅首次触发一次）。
+    func updateShelfOffset(_ x: CGFloat) -> Bool {
+        guard x.isFinite else { return false }
         if x < -14 {
             if !didBounceShelfEdge {
                 didBounceShelfEdge = true
@@ -460,19 +462,16 @@ final class RDScrollTracker {
         return false
     }
 
-    /// 横向片单内容宽度（仅布局变化时更新，不触发视图重算）。
-    func updateTopRankContentWidth(_ width: CGFloat) {
-        guard width.isFinite, width > 0 else { return }
-        topRankContentWidth = width
-    }
-
     /// Top 10 榜单：按滚动速度返回吸附触感速度，两端越界返回回弹事件。
-    func updateTopRank(_ minX: CGFloat, viewportWidth: CGFloat) -> (snapVelocity: Double?, edgeBounce: Bool) {
-        guard minX.isFinite else { return (nil, false) }
-        if topRankBaseX == nil { topRankBaseX = minX }
-        let x = (topRankBaseX ?? minX) - minX
-        let maxX = max(0, topRankContentWidth - viewportWidth)
+    func updateTopRank(offsetX x: CGFloat, maxX: CGFloat) -> (snapVelocity: Double?, edgeBounce: Bool) {
+        guard x.isFinite, maxX.isFinite else { return (nil, false) }
         let now = CACurrentMediaTime()
+        if !primed {
+            primed = true
+            lastOffsetX = x
+            lastSampleTime = now
+            lastSnapBucket = Int(max(0, x) / 145)
+        }
         let dt = max(now - lastSampleTime, 0.016)
         let velocity = Double(x - lastOffsetX) / dt
         lastOffsetX = x
@@ -484,9 +483,8 @@ final class RDScrollTracker {
             lastSnapBucket = bucket
             snapVelocity = velocity
         }
-        let pastEdge = x < -14 || (maxX > 20 && x > maxX + 14)
         var edgeBounce = false
-        if pastEdge {
+        if x < -14 || (maxX > 20 && x > maxX + 14) {
             if !didBounceTopRankEdge {
                 didBounceTopRankEdge = true
                 edgeBounce = true
@@ -498,53 +496,122 @@ final class RDScrollTracker {
     }
 }
 
-// MARK: - iOS 16 滚动偏移观测（替代 iOS 18+ `onScrollGeometryChange`）
+// MARK: - 低开销滚动观测（UIKit contentOffset KVO，替代逐帧 SwiftUI Preference）
 
-/// 纵向滚动内容顶部标记点 Y 值（相对命名坐标空间）。
-struct RDScrollOffsetYKey: PreferenceKey {
-    static var defaultValue: CGFloat = .infinity
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+struct RDScrollMetrics {
+    let offset: CGFloat
+    let contentLength: CGFloat
+    let viewportLength: CGFloat
 }
 
-/// 横向滚动内容左侧标记点 X 值（相对命名坐标空间）。
-struct RDScrollOffsetXKey: PreferenceKey {
-    static var defaultValue: CGFloat = .infinity
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
+/// 尺寸极小的 UIViewRepresentable 探针：挂到 ScrollView 内容上，向上找到最近的 UIScrollView，
+/// 用 KVO 观察 contentOffset / contentSize。滚动帧只走 UIKit 回调，不再触发 GeometryReader
+/// 与 PreferenceKey 合并；SwiftUI 仅在越过吸顶阈值等事件时更新状态。
+struct RDScrollObserver: UIViewRepresentable {
+    enum Axis { case vertical, horizontal }
 
-/// 横向滚动内容宽度。
-struct RDScrollContentWidthKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
+    let axis: Axis
+    let onChange: (RDScrollMetrics) -> Void
 
-/// 纵向滚动内容偏移探针：作为 ScrollView 内部内容容器的 `.background` 使用，
-/// 搭配 ScrollView 上的 `.coordinateSpace(name:)` 与 `.onPreferenceChange(RDScrollOffsetYKey.self)`。
-struct RDVerticalScrollOffsetProbe: View {
-    let space: String
-    var body: some View {
-        GeometryReader { geo in
-            Color.clear.preference(key: RDScrollOffsetYKey.self,
-                                   value: geo.frame(in: .named(space)).minY)
+    func makeCoordinator() -> Coordinator { Coordinator(axis: axis, onChange: onChange) }
+
+    func makeUIView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ uiView: ObserverView, context: Context) {
+        context.coordinator.axis = axis
+        context.coordinator.onChange = onChange
+        uiView.coordinator = context.coordinator
+        context.coordinator.attachIfNeeded(from: uiView)
+    }
+
+    final class Coordinator {
+        var axis: Axis
+        var onChange: (RDScrollMetrics) -> Void
+        private weak var view: ObserverView?
+        private weak var scrollView: UIScrollView?
+        private var offsetObservation: NSKeyValueObservation?
+        private var sizeObservation: NSKeyValueObservation?
+        private var retryCount = 0
+
+        init(axis: Axis, onChange: @escaping (RDScrollMetrics) -> Void) {
+            self.axis = axis
+            self.onChange = onChange
+        }
+
+        func attachIfNeeded(from view: ObserverView) {
+            self.view = view
+            if scrollView != nil { return }
+            if bindNearestScrollView(from: view) { return }
+            guard retryCount < 30 else { return }
+            retryCount += 1
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.attachIfNeeded(from: view)
+            }
+        }
+
+        private func bindNearestScrollView(from view: UIView) -> Bool {
+            var ancestor = view.superview
+            while let current = ancestor {
+                if let scroll = current as? UIScrollView {
+                    bind(scroll)
+                    return true
+                }
+                ancestor = current.superview
+            }
+            return false
+        }
+
+        private func bind(_ scroll: UIScrollView) {
+            scrollView = scroll
+            retryCount = 0
+            offsetObservation = scroll.observe(\.contentOffset, options: [.new]) { [weak self] scroll, _ in
+                self?.emit(scroll)
+            }
+            sizeObservation = scroll.observe(\.contentSize, options: [.new]) { [weak self] scroll, _ in
+                self?.emit(scroll)
+            }
+            // 首次回调用异步，避免在 SwiftUI updateUIView 过程中同步改 State。
+            DispatchQueue.main.async { [weak self, weak scroll] in
+                guard let self, let scroll else { return }
+                self.emit(scroll)
+            }
+        }
+
+        private func emit(_ scroll: UIScrollView) {
+            let metrics: RDScrollMetrics
+            switch axis {
+            case .vertical:
+                metrics = RDScrollMetrics(offset: scroll.contentOffset.y,
+                                          contentLength: scroll.contentSize.height,
+                                          viewportLength: scroll.bounds.height)
+            case .horizontal:
+                metrics = RDScrollMetrics(offset: scroll.contentOffset.x,
+                                          contentLength: scroll.contentSize.width,
+                                          viewportLength: scroll.bounds.width)
+            }
+            onChange(metrics)
         }
     }
-}
 
-/// 横向滚动内容偏移/宽度探针：作为横向 ScrollView 内容容器的 `.background` 使用。
-struct RDHorizontalScrollProbe: View {
-    let space: String
-    var reportsWidth: Bool = false
-    var body: some View {
-        GeometryReader { geo in
-            let frame = geo.frame(in: .named(space))
-            if reportsWidth {
-                Color.clear
-                    .preference(key: RDScrollOffsetXKey.self, value: frame.minX)
-                    .preference(key: RDScrollContentWidthKey.self, value: geo.size.width)
-            } else {
-                Color.clear
-                    .preference(key: RDScrollOffsetXKey.self, value: frame.minX)
-            }
+    final class ObserverView: UIView {
+        var coordinator: Coordinator?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            coordinator?.attachIfNeeded(from: self)
+        }
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            coordinator?.attachIfNeeded(from: self)
         }
     }
 }
@@ -739,16 +806,15 @@ struct RDGemFacetSurface<S: InsettableShape>: View {
                 .strokeBorder(
                     LinearGradient(
                         colors: [
-                            RD.Palette.gemCaustic.opacity(0.70),
-                            RD.Palette.gemCore.opacity(0.25),
-                            RD.Palette.gemBright.opacity(0.45)
+                            RD.Palette.gemCaustic.opacity(0.58),
+                            RD.Palette.gemCore.opacity(0.20),
+                            RD.Palette.gemBright.opacity(0.38)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 2.0
+                    lineWidth: 1.6
                 )
-                .blur(radius: 1.5)
                 .clipShape(shape)
 
             // 5. 边缘一线亮（0.9pt 锐利白粉晶体高光边）
@@ -949,7 +1015,13 @@ struct RDGemSecondaryButtonStyle: ButtonStyle {
             .padding(.vertical, verticalPadding)
             .background {
                 ZStack {
-                    shape.fill(.ultraThinMaterial).opacity(0.68)
+                    shape.fill(
+                        LinearGradient(
+                            colors: [RD.Palette.legacyGlassTop, RD.Palette.legacyGlassBottom],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
                     shape.fill(RD.Palette.glassSecondaryFill)
                     shape.strokeBorder(RD.Gem.cardBorderGradient, lineWidth: 0.75)
                 }
@@ -996,15 +1068,24 @@ struct RDGlassHeroButtonStyle: ButtonStyle {
             .frame(maxWidth: capsule ? nil : .infinity, minHeight: minHeight)
             .padding(.horizontal, capsule ? 18 : 0)
             .background {
-                let bg = ZStack {
-                    shape.fill(.ultraThinMaterial).opacity(0.70)
+                let fillGradient = mediaOverlay
+                    ? LinearGradient(
+                        colors: [
+                            Color(red: 46/255, green: 46/255, blue: 52/255).opacity(0.80),
+                            Color(red: 22/255, green: 22/255, blue: 26/255).opacity(0.70)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    : LinearGradient(
+                        colors: [RD.Palette.legacyGlassTop, RD.Palette.legacyGlassBottom],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                ZStack {
+                    shape.fill(fillGradient)
                     shape.fill(mediaOverlay ? Color(red: 22/255, green: 22/255, blue: 26/255).opacity(0.52) : RD.Palette.glassSecondaryFill)
                     shape.strokeBorder(mediaOverlay ? RD.Gem.posterBorderGradient : RD.Gem.cardBorderGradient, lineWidth: 0.75)
-                }
-                if mediaOverlay {
-                    bg.environment(\.colorScheme, .dark)
-                } else {
-                    bg
                 }
             }
             .shadow(color: mediaOverlay ? .black.opacity(0.38) : RD.Palette.secondaryButtonShadow, radius: 6, y: 3)
@@ -1204,7 +1285,13 @@ extension View {
         foregroundStyle(RD.Palette.textPrimary)
             .background {
                 ZStack {
-                    shape.fill(.ultraThinMaterial).opacity(0.70)
+                    shape.fill(
+                        LinearGradient(
+                            colors: [RD.Palette.legacyGlassTop, RD.Palette.legacyGlassBottom],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
                     shape.fill(RD.Palette.glassSecondaryFill)
                     shape.strokeBorder(RD.Gem.cardBorderGradient, lineWidth: 0.75)
                 }
@@ -1419,23 +1506,17 @@ struct RDStickyTopBarBackground: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
+            // iOS 16 上避免整条 .ultraThinMaterial 实时背景模糊随滚动逐帧重算，改用不透明度渐变近似。
             LinearGradient(
                 colors: [
-                    RD.Palette.background.opacity(scrolled ? 0.92 : 0.65),
-                    RD.Palette.background.opacity(scrolled ? 0.78 : 0)
+                    RD.Palette.background.opacity(scrolled ? 0.97 : 0.65),
+                    RD.Palette.background.opacity(scrolled ? 0.90 : 0)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
             )
             Rectangle()
-                .fill(RD.Palette.background.opacity(scrolled ? 0.72 : 0))
-                .background {
-                    if scrolled {
-                        Rectangle()
-                            .fill(.ultraThinMaterial)
-                            .opacity(0.65)
-                    }
-                }
+                .fill(RD.Palette.background.opacity(scrolled ? 0.82 : 0))
             if scrolled {
                 Rectangle()
                     .fill(
@@ -1751,7 +1832,6 @@ struct RemoteCover: View {
     private var placeholder: some View {
         ZStack {
             RD.Palette.surface
-            RDSkeletonBox(cornerRadius: 0, fill: RD.Palette.surface)
             Image(systemName: "play.rectangle.fill")
                 .font(.system(size: 24))
                 .foregroundStyle(RD.Palette.textTertiary.opacity(0.45))
@@ -1804,14 +1884,9 @@ struct RDHeroArtworkView: View {
                 .clipped()
         } else {
             ZStack(alignment: .trailing) {
-                // 1. 同图高斯模糊铺满卡片打底
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: width, height: artworkHeight)
+                // 1. 同图高斯模糊铺满卡片打底（先缩到小图再模糊/放大，避免大面积逐帧离屏模糊）
+                heroBlurredBackdrop(img: img, width: width, height: artworkHeight, tint: Color.black.opacity(0.42))
                     .scaleEffect(1.18)
-                    .blur(radius: 36)
-                    .overlay(Color.black.opacity(0.42))
                     .clipped()
 
                 // 2. 完整竖海报靠右清晰呈现（零裁切）
@@ -1844,13 +1919,8 @@ struct RDHeroArtworkView: View {
     private func compactArtwork(img: UIImage, isLandscape: Bool) -> some View {
         if isLandscape {
             ZStack {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: width, height: artworkHeight)
+                heroBlurredBackdrop(img: img, width: width, height: artworkHeight, tint: RD.Palette.compactHeroWingMist)
                     .scaleEffect(1.16)
-                    .blur(radius: 28)
-                    .overlay(RD.Palette.compactHeroWingMist)
                     .clipped()
 
                 Image(uiImage: img)
@@ -1874,13 +1944,8 @@ struct RDHeroArtworkView: View {
         } else {
             // 竖版海报按宽度完整显示（不裁左右），上部主角清晰，底部自带标题区渐隐至背景色
             ZStack(alignment: .top) {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: width, height: artworkHeight)
+                heroBlurredBackdrop(img: img, width: width, height: artworkHeight, tint: RD.Palette.compactHeroWingMist)
                     .scaleEffect(1.14)
-                    .blur(radius: 26)
-                    .overlay(RD.Palette.compactHeroWingMist)
                     .clipped()
 
                 Image(uiImage: img)
@@ -1905,5 +1970,22 @@ struct RDHeroArtworkView: View {
             }
             .frame(width: width, height: artworkHeight)
         }
+    }
+
+    /// 小尺寸采样后模糊再放大：大幅降低高斯模糊像素量，滚动时几乎不再产生离屏模糊开销。
+    private func heroBlurredBackdrop(img: UIImage, width: CGFloat, height: CGFloat, tint: Color) -> some View {
+        let sampleW: CGFloat = 96
+        let sampleH = max(8, sampleW * height / max(width, 1))
+        let scaleX = width / sampleW
+        let scaleY = height / sampleH
+        return Image(uiImage: img)
+            .resizable()
+            .scaledToFill()
+            .frame(width: sampleW, height: sampleH)
+            .clipped()
+            .blur(radius: 9)
+            .scaleEffect(x: scaleX, y: scaleY)
+            .frame(width: width, height: height)
+            .overlay(tint)
     }
 }

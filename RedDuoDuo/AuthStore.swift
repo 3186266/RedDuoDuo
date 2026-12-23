@@ -71,6 +71,24 @@ final class AuthStore: ObservableObject {
         try await ManjuAPI.shared.upsmsVerify(mfa: mfa)
     }
 
+    // MARK: - 官网扫码登录（hongguoduanju.com，无需上行短信）
+
+    func startQRLogin() async throws -> QRLoginTicket {
+        try await ManjuAPI.shared.startWebQRLogin()
+    }
+
+    func pollQRLogin(ticket: QRLoginTicket) async throws -> QRLoginPollResult {
+        let result = try await ManjuAPI.shared.pollWebQRLogin(ticket: ticket)
+        if case .confirmed(let newSession) = result {
+            applyNewSession(newSession)
+        }
+        return result
+    }
+
+    func cancelQRLogin() async {
+        await ManjuAPI.shared.cancelWebQRLogin()
+    }
+
     func completeMfaRelogin(mobile: String, code: String, csrfToken: String, mfa: MfaContext) async throws -> AuthSession {
         let outcome = try await ManjuAPI.shared.smsLogin(
             mobile: mobile,

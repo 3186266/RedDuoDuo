@@ -26,9 +26,10 @@ concurrency:
 jobs:
   build-ipa:
     name: Build unsigned IPA (iOS 16.0+)
-    # Apple Silicon macOS 26 运行器，预装 Xcode 26（含 iOS 26 SDK，
+    # macOS 26 Intel 运行器，预装 Xcode 26（含 iOS 26 SDK，
     # 代码里的 #if compiler(>=6.2) + #available(iOS 26) 玻璃效果分支可正常编译）。
-    runs-on: macos-26
+    # 不用 arm64 运行器：GitHub 免费 arm64 macOS 池排队严重，经常 15 分钟拿不到机器被取消。
+    runs-on: macos-26-intel
     timeout-minutes: 90
     permissions:
       contents: write # 仅 v* tag 时用于上传 Release 附件

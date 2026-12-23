@@ -92,7 +92,7 @@
 3. 在该次运行页面底部的 **Artifacts** 下载 `RedDuoDuo-x.y.z-unsigned-ipa`（GitHub 会再包一层 zip，解压即得 `.ipa`），运行摘要里会列出文件大小、SHA-256、最低系统版本与架构；
 4. 也可以手动在 Actions 页点击 **Run workflow**；或推送 `v*` tag（例如 `git tag v1.4.9 && git push origin v1.4.9`），会额外自动创建 GitHub Release 并附上 IPA。
 
-说明：构建在 `macos-26` 运行器（Xcode 26 / iOS 26 SDK）上进行，使用 `CODE_SIGNING_ALLOWED=NO` 产出未签名包，部署目标为 iOS 16.0；产物保留 30 天，安装方式同上文「下载与安装」。
+说明：构建在 `macos-26-intel` 运行器（Xcode 26 / iOS 26 SDK）上进行，使用 `CODE_SIGNING_ALLOWED=NO` 产出未签名包，部署目标为 iOS 16.0；产物保留 30 天，安装方式同上文「下载与安装」。
 
 ## 使用说明
 

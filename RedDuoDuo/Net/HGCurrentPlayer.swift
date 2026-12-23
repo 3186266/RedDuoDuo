@@ -86,7 +86,7 @@ enum HGCurrentPlayer {
             var headers: [String: String] = [
                 "x-khronos": String(ts),
                 "x-helios": helios(UInt64(ts), "646637794", "8662", le(ent, 4)),
-                "x-ss-req-ticket": ticket,
+                "x-ss-req-ticket": String(ticket),
                 "x-medusa": try medusaV5(qhash: qhash, digest: digest, ts: ts, values: values,
                                          msgRand: le(ent, 0), nonce: le(ent, 8), packedRand: le(ent, 12),
                                          envLaunch: 100 + Int64(le(ent, 16) % 21),

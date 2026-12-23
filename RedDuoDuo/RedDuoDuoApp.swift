@@ -86,7 +86,7 @@ struct RootTabView: View {
                 let wide = RD.isWide(geo.size.width)
                 Color.clear
                     .onAppear { RDHaptics.shared.playWideTransition(toWide: wide) }
-                    .onChange(of: wide) { _, newWide in
+                    .onChange(of: wide) { newWide in
                         RDHaptics.shared.playWideTransition(toWide: newWide)
                     }
             }

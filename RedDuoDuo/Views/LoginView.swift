@@ -55,7 +55,8 @@ struct LoginView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(RD.Palette.background, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                // iOS 16 兼容：`.topBarLeading` 自 iOS 17 起才可用。
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("关闭") {
                         mfaPollTask?.cancel()
                         dismiss()

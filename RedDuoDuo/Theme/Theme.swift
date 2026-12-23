@@ -334,7 +334,15 @@ enum RD {
     // MARK: 动效节奏（对齐 DouDuo / Netflix 轻快回弹）
     enum Motion {
         static let press = Animation.spring(response: 0.24, dampingFraction: 0.78)
-        static let snappy = Animation.snappy(duration: 0.22)
+        // iOS 16 兼容：`Animation.snappy` 自 iOS 17 起才可用，低版本回退为相近的弹簧动画。
+        static let snappy: Animation = {
+            #if compiler(>=5.9)
+            if #available(iOS 17.0, *) {
+                return .snappy(duration: 0.22)
+            }
+            #endif
+            return .spring(response: 0.3, dampingFraction: 0.82)
+        }()
         static let fade = Animation.easeInOut(duration: 0.22)
     }
 
@@ -380,7 +388,7 @@ struct RDSafeAreaProbe: View {
         GeometryReader { geo in
             Color.clear
                 .onAppear { update(geo.safeAreaInsets) }
-                .onChange(of: geo.safeAreaInsets) { _, new in update(new) }
+                .onChange(of: geo.safeAreaInsets) { new in update(new) }
         }
         .allowsHitTesting(false)
     }
@@ -395,29 +403,62 @@ struct RDSafeAreaProbe: View {
     }
 }
 
-/// 在不忽略水平安全区的内容容器内，叠加 iOS 27.1+ `reservedRegions(kind: .occlusion)`（例如右侧悬浮状态/标签栏）避让宽度，防止任何内容钻到底下。
+/// 页面水平安全边距。原版叠加 iOS 27.1+ `reservedRegions(kind: .occlusion)` 避让宽度；
+/// iOS 16 兼容移植中移除该依赖（iOS 16/17 无此 API，运行时原本也走空分支），统一退回 gutter。
 enum RDLayoutInsets {
     static func horizontal(in geo: GeometryProxy, gutter: CGFloat = RD.Space.gutter) -> (leading: CGFloat, trailing: CGFloat) {
-        var leadingOcc: CGFloat = 0
-        var trailingOcc: CGFloat = 0
-        if #available(iOS 27.1, *) {
-            let bounds = CGRect(origin: .zero, size: geo.size)
-            if bounds.width > 120, bounds.height > 120 {
-                for region in geo.reservedRegions(kind: .occlusion, layoutDirectionBehavior: .fixed) where region.isActive {
-                    let f = region.frame.standardized
-                    guard f.width > 1, f.height > 1, f.intersects(bounds), f.width < bounds.width * 0.42 else { continue }
-                    if f.midX > bounds.width * 0.62 {
-                        trailingOcc = max(trailingOcc, bounds.maxX - f.minX)
-                    } else if f.midX < bounds.width * 0.38 {
-                        leadingOcc = max(leadingOcc, f.maxX - bounds.minX)
-                    }
-                }
+        (leading: gutter, trailing: gutter)
+    }
+}
+
+// MARK: - iOS 16 滚动偏移观测（替代 iOS 18+ `onScrollGeometryChange`）
+
+/// 纵向滚动内容顶部标记点 Y 值（相对命名坐标空间）。
+struct RDScrollOffsetYKey: PreferenceKey {
+    static var defaultValue: CGFloat = .infinity
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// 横向滚动内容左侧标记点 X 值（相对命名坐标空间）。
+struct RDScrollOffsetXKey: PreferenceKey {
+    static var defaultValue: CGFloat = .infinity
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// 横向滚动内容宽度。
+struct RDScrollContentWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// 纵向滚动内容偏移探针：作为 ScrollView 内部内容容器的 `.background` 使用，
+/// 搭配 ScrollView 上的 `.coordinateSpace(name:)` 与 `.onPreferenceChange(RDScrollOffsetYKey.self)`。
+struct RDVerticalScrollOffsetProbe: View {
+    let space: String
+    var body: some View {
+        GeometryReader { geo in
+            Color.clear.preference(key: RDScrollOffsetYKey.self,
+                                   value: geo.frame(in: .named(space)).minY)
+        }
+    }
+}
+
+/// 横向滚动内容偏移/宽度探针：作为横向 ScrollView 内容容器的 `.background` 使用。
+struct RDHorizontalScrollProbe: View {
+    let space: String
+    var reportsWidth: Bool = false
+    var body: some View {
+        GeometryReader { geo in
+            let frame = geo.frame(in: .named(space))
+            if reportsWidth {
+                Color.clear
+                    .preference(key: RDScrollOffsetXKey.self, value: frame.minX)
+                    .preference(key: RDScrollContentWidthKey.self, value: geo.size.width)
+            } else {
+                Color.clear
+                    .preference(key: RDScrollOffsetXKey.self, value: frame.minX)
             }
         }
-        return (
-            leading: gutter + min(leadingOcc, 120),
-            trailing: gutter + min(trailingOcc, 120)
-        )
     }
 }
 
@@ -750,7 +791,7 @@ private struct RDGemButtonSurface<S: InsettableShape>: View {
         }
         .opacity(isEnabled ? (isPressed ? 0.90 : 1.0) : 0.45)
         .allowsHitTesting(false)
-        .onChange(of: isPressed) { _, pressed in
+        .onChange(of: isPressed) { pressed in
             guard haptics, isEnabled else { return }
             if pressed {
                 RDHaptics.shared.prepareLightweight()
@@ -821,7 +862,7 @@ struct RDGemSecondaryButtonStyle: ButtonStyle {
             .padding(.vertical, verticalPadding)
             .background {
                 ZStack {
-                    shape.fill(.ultraThinMaterial.opacity(0.68))
+                    shape.fill(.ultraThinMaterial).opacity(0.68)
                     shape.fill(RD.Palette.glassSecondaryFill)
                     shape.strokeBorder(RD.Gem.cardBorderGradient, lineWidth: 0.75)
                 }
@@ -869,7 +910,7 @@ struct RDGlassHeroButtonStyle: ButtonStyle {
             .padding(.horizontal, capsule ? 18 : 0)
             .background {
                 let bg = ZStack {
-                    shape.fill(.ultraThinMaterial.opacity(0.70))
+                    shape.fill(.ultraThinMaterial).opacity(0.70)
                     shape.fill(mediaOverlay ? Color(red: 22/255, green: 22/255, blue: 26/255).opacity(0.52) : RD.Palette.glassSecondaryFill)
                     shape.strokeBorder(mediaOverlay ? RD.Gem.posterBorderGradient : RD.Gem.cardBorderGradient, lineWidth: 0.75)
                 }
@@ -1042,13 +1083,45 @@ extension View {
     func rdTitleShadow() -> some View { modifier(RDAdaptiveTitleShadowModifier()) }
 
     /// 借 DouDuo 的 ddMediaGlassCircle：iOS 26 液态玻璃圆底（跟随所在容器 colorScheme；播放器舞台保持深色）。
+    /// iOS 16–25 回退为 ultraThinMaterial + 玻璃填充 + 细描边。
+    @ViewBuilder
     func rdGlassCircle() -> some View {
-        foregroundStyle(RD.Palette.textPrimary).glassEffect(.regular.interactive(), in: .circle)
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            foregroundStyle(RD.Palette.textPrimary).glassEffect(.regular.interactive(), in: .circle)
+        } else {
+            rdLegacyGlass(shape: Circle())
+        }
+        #else
+        rdLegacyGlass(shape: Circle())
+        #endif
     }
 
     /// 借 DouDuo 的 ddMediaGlassCapsule：iOS 26 液态玻璃胶囊（跟随所在容器 colorScheme；播放器舞台保持深色）。
+    /// iOS 16–25 回退为 ultraThinMaterial + 玻璃填充 + 细描边。
+    @ViewBuilder
     func rdGlassCircleCapsule() -> some View {
-        foregroundStyle(RD.Palette.textPrimary).glassEffect(.regular.interactive(), in: .capsule)
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            foregroundStyle(RD.Palette.textPrimary).glassEffect(.regular.interactive(), in: .capsule)
+        } else {
+            rdLegacyGlass(shape: Capsule(style: .continuous))
+        }
+        #else
+        rdLegacyGlass(shape: Capsule(style: .continuous))
+        #endif
+    }
+
+    @ViewBuilder
+    private func rdLegacyGlass<S: InsettableShape>(shape: S) -> some View {
+        foregroundStyle(RD.Palette.textPrimary)
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial).opacity(0.70)
+                    shape.fill(RD.Palette.glassSecondaryFill)
+                    shape.strokeBorder(RD.Gem.cardBorderGradient, lineWidth: 0.75)
+                }
+            }
     }
 }
 
@@ -1269,7 +1342,13 @@ struct RDStickyTopBarBackground: View {
             )
             Rectangle()
                 .fill(RD.Palette.background.opacity(scrolled ? 0.72 : 0))
-                .background(scrolled ? AnyShapeStyle(.ultraThinMaterial.opacity(0.65)) : AnyShapeStyle(.clear))
+                .background {
+                    if scrolled {
+                        Rectangle()
+                            .fill(.ultraThinMaterial)
+                            .opacity(0.65)
+                    }
+                }
             if scrolled {
                 Rectangle()
                     .fill(

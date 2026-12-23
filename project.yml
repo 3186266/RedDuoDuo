@@ -2,7 +2,9 @@ name: RedDuoDuo
 options:
   bundleIdPrefix: com.yourname
   deploymentTarget:
-    iOS: "26.0"
+    # iOS 16 兼容移植：原仓库为 iOS 26.0（部分布局依赖 iOS 27.1）。
+    # 兼容层使用旧版 SwiftUI API，最低可运行于 iOS 16.0（如 16.6.1 越狱机）。
+    iOS: "16.0"
   createIntermediateGroups: true
   generateEmptyDirectories: true
 packages:

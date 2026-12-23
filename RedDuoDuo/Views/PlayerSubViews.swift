@@ -246,7 +246,7 @@ struct PlayerEpisodeDrawer: View {
                         }
                     }
                 }
-                .onChange(of: currentIndex) { _, newIdx in
+                .onChange(of: currentIndex) { newIdx in
                     syncRangeToCurrent(index: newIdx)
                     if let cur = episodes[safe: newIdx] {
                         withAnimation(RD.Motion.snappy) {
@@ -571,7 +571,7 @@ struct DuoBingeWorkbench: View {
                     proxy.scrollTo(cur.vid, anchor: .center)
                 }
             }
-            .onChange(of: currentIndex) { _, newIdx in
+            .onChange(of: currentIndex) { newIdx in
                 if let cur = episodes[safe: newIdx] {
                     withAnimation(RD.Motion.snappy) {
                         proxy.scrollTo(cur.vid, anchor: .center)
@@ -769,7 +769,7 @@ struct AudioModeCoverOverlay: View {
             .padding(24)
         }
         .onAppear { pulse = isPlaying }
-        .onChange(of: isPlaying) { _, playing in pulse = playing }
+        .onChange(of: isPlaying) { playing in pulse = playing }
     }
 }
 

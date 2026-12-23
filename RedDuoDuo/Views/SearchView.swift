@@ -11,6 +11,7 @@ struct SearchView: View {
     @State private var searched = false
     @State private var safeInsets = RDScreenMetrics.keyWindowSafeAreaInsets
     @State private var scrollOffset: CGFloat = 0
+    @State private var scrollBaseY: CGFloat?
     @State private var wasScrolledPastTopBar = false
     @FocusState private var searchFocused: Bool
 
@@ -58,10 +59,14 @@ struct SearchView: View {
                                 .padding(.top, topClearance)
                                 .padding(.bottom, RD.Space.xl)
                                 .frame(width: fullWidth, alignment: .leading)
+                                .background(RDVerticalScrollOffsetProbe(space: "search-scroll"))
                             }
-                            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                                geo.contentOffset.y + geo.contentInsets.top
-                            } action: { _, offset in
+                            .coordinateSpace(name: "search-scroll")
+                            .onPreferenceChange(RDScrollOffsetYKey.self) { minY in
+                                guard minY.isFinite else { return }
+                                let base = scrollBaseY ?? minY
+                                if scrollBaseY == nil { scrollBaseY = minY }
+                                let offset = base - minY
                                 scrollOffset = offset
                                 let crossed = offset > 28
                                 if crossed && !wasScrolledPastTopBar {
@@ -89,7 +94,7 @@ struct SearchView: View {
             .navigationDestination(for: Series.self) { item in
                 DetailView(initial: item)
             }
-            .onChange(of: searchFocused) { _, focused in
+            .onChange(of: searchFocused) { focused in
                 if focused {
                     RDHaptics.shared.playSearchFocus()
                 }

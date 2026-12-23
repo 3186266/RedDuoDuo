@@ -17,6 +17,7 @@ struct ProfileView: View {
     @State private var deviceID = ""
     @State private var safeInsets = RDScreenMetrics.keyWindowSafeAreaInsets
     @State private var scrollOffset: CGFloat = 0
+    @State private var scrollBaseY: CGFloat?
     @State private var wasScrolledPastTopBar = false
 
     var body: some View {
@@ -91,10 +92,14 @@ struct ProfileView: View {
                                 .padding(.trailing, trailingPad)
                                 .padding(.bottom, RD.Space.xl)
                                 .frame(width: fullWidth, alignment: .leading)
+                                .background(RDVerticalScrollOffsetProbe(space: "profile-scroll"))
                             }
-                            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                                geo.contentOffset.y + geo.contentInsets.top
-                            } action: { _, offset in
+                            .coordinateSpace(name: "profile-scroll")
+                            .onPreferenceChange(RDScrollOffsetYKey.self) { minY in
+                                guard minY.isFinite else { return }
+                                let base = scrollBaseY ?? minY
+                                if scrollBaseY == nil { scrollBaseY = minY }
+                                let offset = base - minY
                                 scrollOffset = offset
                                 let crossed = offset > 28
                                 if crossed && !wasScrolledPastTopBar {
@@ -157,7 +162,7 @@ struct ProfileView: View {
             .onDisappear {
                 offline.isOfflineUIVisible = false
             }
-            .onChange(of: auth.sessionExpiredNotice) { _, notice in
+            .onChange(of: auth.sessionExpiredNotice) { notice in
                 if notice != nil {
                     RDHaptics.shared.playSessionExpiredNotice()
                 }
@@ -527,7 +532,7 @@ struct ProfileView: View {
             }
             .pickerStyle(.segmented)
             .tint(RD.Palette.accent)
-            .onChange(of: appearanceMode) { _, _ in
+            .onChange(of: appearanceMode) { _ in
                 RDHaptics.shared.playChipSelect()
             }
 

@@ -381,7 +381,7 @@ struct PlayerView: View {
                     }
                 }
                 .frame(width: fullW, height: fullH)
-                .onChange(of: panes?.isPhysicalFold) { _, isFold in
+                .onChange(of: panes?.isPhysicalFold) { isFold in
                     if let isFold {
                         RDHaptics.shared.playWideTransition(toWide: !isFold)
                     }
@@ -421,21 +421,21 @@ struct PlayerView: View {
             }
             RDHaptics.shared.prepareLightweight()
         }
-        .onChange(of: prefs.backgroundAudioEnabled) { _, val in
+        .onChange(of: prefs.backgroundAudioEnabled) { val in
             controller.setBackgroundAudioEnabled(val)
         }
-        .onChange(of: controller.isPlaying) { _, playing in
+        .onChange(of: controller.isPlaying) { playing in
             if !playing { endSpeedBoostIfNeeded() }
             scheduleAutoHide()
             syncNowPlayingInfo()
         }
-        .onChange(of: controller.stateText) { _, state in
+        .onChange(of: controller.stateText) { state in
             handlePlayerStateChanged(state)
         }
-        .onChange(of: loading) { _, _ in scheduleAutoHide() }
-        .onChange(of: showControls) { _, _ in scheduleAutoHide() }
-        .onChange(of: showEpisodeDrawer) { _, _ in scheduleAutoHide() }
-        .onChange(of: index) { _, _ in
+        .onChange(of: loading) { _ in scheduleAutoHide() }
+        .onChange(of: showControls) { _ in scheduleAutoHide() }
+        .onChange(of: showEpisodeDrawer) { _ in scheduleAutoHide() }
+        .onChange(of: index) { _ in
             endSpeedBoostIfNeeded()
             firedAutoNextCountdownBeats.removeAll()
             showFinaleOverlay = false
@@ -443,7 +443,7 @@ struct PlayerView: View {
         .task(id: "\(activeSeries.id)-\(index)-\(seriesSwitchToken)") {
             await load(index, forceNew: false)
         }
-        .onChange(of: controller.time) { _, newTime in
+        .onChange(of: controller.time) { newTime in
             guard !loading, error == nil else { return }
             handlePlaybackTimeTick(newTime)
             let now = Date().timeIntervalSince1970
@@ -454,7 +454,7 @@ struct PlayerView: View {
                 syncNowPlayingInfo()
             }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase) { phase in
             if phase != .active {
                 endSpeedBoostIfNeeded()
                 persistProgress(force: true)

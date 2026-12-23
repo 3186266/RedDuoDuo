@@ -443,13 +443,13 @@ struct GoldenHookFeedView: View {
             }
             await playCurrentHook()
         }
-        .onChange(of: controller.time) { _, t in
+        .onChange(of: controller.time) { t in
             if !didFirePremiereHaptic, t > 0.5, controller.isPlaying || controller.hasVideoOut {
                 didFirePremiereHaptic = true
                 RDHaptics.shared.playSignaturePremiere()
             }
         }
-        .onChange(of: controller.stateText) { _, state in
+        .onChange(of: controller.stateText) { state in
             if state == "ended", isActive, !loading, error == nil, hookIndex < feed.count - 1 {
                 switchHook(delta: 1)
             }

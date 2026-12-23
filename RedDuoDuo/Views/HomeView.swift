@@ -27,7 +27,11 @@ struct HomeView: View {
     @State private var heroIndexOffset: Int = 0
     @State private var safeInsets = RDScreenMetrics.keyWindowSafeAreaInsets
     @State private var scrollOffset: CGFloat = 0
+    @State private var scrollBaseY: CGFloat?
     @State private var wasScrolledPastTopBar = false
+    @State private var bingeShelfBaseX: CGFloat?
+    @State private var topRankBaseX: CGFloat?
+    @State private var topRankContentWidth: CGFloat = 0
     @State private var didFireFeedEndHaptic = false
     @State private var lastTopRankSnapBucket = -1
     @State private var lastTopRankOffset: CGFloat = 0
@@ -113,7 +117,7 @@ struct HomeView: View {
                                         quickDiscoveryBar(wide: wide, leadingPad: leadingPad, trailingPad: trailingPad)
 
                                         if !topRank.isEmpty {
-                                            topRankSection(leadingPad: leadingPad, trailingPad: trailingPad)
+                                            topRankSection(leadingPad: leadingPad, trailingPad: trailingPad, viewportWidth: fullWidth)
                                         }
 
                                         // A11: 按时长片单行（半小时刷完 / 全集完结）
@@ -133,10 +137,14 @@ struct HomeView: View {
                                     }
                                 }
                                 .frame(width: fullWidth, alignment: .leading)
+                                .background(RDVerticalScrollOffsetProbe(space: "home-scroll"))
                             }
-                            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                                geo.contentOffset.y + geo.contentInsets.top
-                            } action: { _, offset in
+                            .coordinateSpace(name: "home-scroll")
+                            .onPreferenceChange(RDScrollOffsetYKey.self) { minY in
+                                guard minY.isFinite else { return }
+                                let base = scrollBaseY ?? minY
+                                if scrollBaseY == nil { scrollBaseY = minY }
+                                let offset = base - minY
                                 scrollOffset = offset
                                 let crossed = offset > 28
                                 if crossed && !wasScrolledPastTopBar {
@@ -187,10 +195,10 @@ struct HomeView: View {
                 didLoad = true
                 await load(force: false)
             }
-            .onChange(of: auth.sessionVersion) { _, _ in
+            .onChange(of: auth.sessionVersion) { _ in
                 Task { await load(force: true) }
             }
-            .onChange(of: auth.sessionExpiredNotice) { _, notice in
+            .onChange(of: auth.sessionExpiredNotice) { notice in
                 if notice != nil {
                     RDHaptics.shared.playSessionExpiredNotice()
                 }
@@ -640,10 +648,14 @@ struct HomeView: View {
                 }
                 .padding(.leading, leadingPad)
                 .padding(.trailing, trailingPad)
+                .background(RDHorizontalScrollProbe(space: "home-binge-shelf"))
             }
-            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                geo.contentOffset.x
-            } action: { _, x in
+            .coordinateSpace(name: "home-binge-shelf")
+            .onPreferenceChange(RDScrollOffsetXKey.self) { minX in
+                guard minX.isFinite else { return }
+                let base = bingeShelfBaseX ?? minX
+                if bingeShelfBaseX == nil { bingeShelfBaseX = minX }
+                let x = base - minX
                 if x < -14 {
                     if !didBounceEdge {
                         didBounceEdge = true
@@ -752,7 +764,7 @@ struct HomeView: View {
 
     // MARK: Top 10 数字榜单
 
-    private func topRankSection(leadingPad: CGFloat, trailingPad: CGFloat) -> some View {
+    private func topRankSection(leadingPad: CGFloat, trailingPad: CGFloat, viewportWidth: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: RD.Space.sm) {
             RDSectionHeader(title: "漫剧热播 Top 10", trailing: "实时热度榜", accentMark: true)
                 .padding(.leading, leadingPad)
@@ -770,12 +782,18 @@ struct HomeView: View {
                 }
                 .padding(.leading, leadingPad)
                 .padding(.trailing, trailingPad)
+                .background(RDHorizontalScrollProbe(space: "home-top-rank", reportsWidth: true))
             }
-            .onScrollGeometryChange(for: CGPoint.self) { geo in
-                CGPoint(x: geo.contentOffset.x, y: max(0, geo.contentSize.width - geo.containerSize.width))
-            } action: { _, pt in
-                let x = pt.x
-                let maxX = pt.y
+            .coordinateSpace(name: "home-top-rank")
+            .onPreferenceChange(RDScrollContentWidthKey.self) { width in
+                topRankContentWidth = width
+            }
+            .onPreferenceChange(RDScrollOffsetXKey.self) { minX in
+                guard minX.isFinite else { return }
+                let base = topRankBaseX ?? minX
+                if topRankBaseX == nil { topRankBaseX = minX }
+                let x = base - minX
+                let maxX = max(0, topRankContentWidth - viewportWidth)
                 let now = CACurrentMediaTime()
                 let dt = max(now - lastTopRankSampleTime, 0.016)
                 let velocity = Double(x - lastTopRankOffset) / dt

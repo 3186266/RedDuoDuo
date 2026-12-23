@@ -1,0 +1,163 @@
+name: Build Unsigned IPA
+
+# 触发方式：
+# 1. push 到 main / master（忽略纯文档改动）→ 构建并上传 Artifact
+# 2. 推送 v* tag → 构建并自动发布到 GitHub Release
+# 3. Pull Request → 仅验证能否编译（产物同样上传 Artifact）
+# 4. Actions 页面手动 Run workflow
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "Licenses/**"
+      - "THIRD_PARTY_NOTICES.md"
+      - ".github/ISSUE_TEMPLATE/**"
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: build-ipa-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA (iOS 16.0+)
+    # Apple Silicon macOS 26 运行器，预装 Xcode 26（含 iOS 26 SDK，
+    # 代码里的 #if compiler(>=6.2) + #available(iOS 26) 玻璃效果分支可正常编译）。
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: write # 仅 v* tag 时用于上传 Release 附件
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 供 gh release create --generate-notes 生成完整变更说明
+
+      - name: 环境信息
+        shell: bash
+        run: |
+          sw_vers
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "Runner arch: $(uname -m)"
+
+      - name: 缓存 VLCKit（约 1 GB）
+        id: vlckit-cache
+        uses: actions/cache@v4
+        with:
+          path: Vendor/VLCKit/VLCKit-all.xcframework
+          key: vlckit-3.6.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: 安装 XcodeGen
+        shell: bash
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: 下载 MobileVLCKit
+        shell: bash
+        run: ./scripts/fetch-vlckit.sh
+
+      - name: 生成 Xcode 工程
+        shell: bash
+        run: xcodegen generate
+
+      - name: 构建并打包未签名 IPA
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+
+          xcodebuild \
+            -project RedDuoDuo.xcodeproj \
+            -scheme RedDuoDuo \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/RedDuoDuo.xcarchive \
+            -derivedDataPath build/DerivedData \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            archive
+
+          APP_PATH="build/RedDuoDuo.xcarchive/Products/Applications/RedDuoDuo.app"
+          test -d "$APP_PATH"
+          test -x "$APP_PATH/RedDuoDuo"
+          test -d "$APP_PATH/Frameworks/MobileVLCKit.framework"
+
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist")
+          MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_PATH/Info.plist")
+          IPA="RedDuoDuo-${VERSION}-unsigned.ipa"
+
+          # 组装 Payload/*.app 结构并压成 IPA（不签名，适用于 TrollStore / AppSync /
+          # AltStore / SideStore / 爱思助手重签）
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          /usr/bin/ditto "$APP_PATH" "build/ipa/Payload/RedDuoDuo.app"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "build/ipa/Payload" "$IPA"
+
+          test -f "$IPA"
+          unzip -l "$IPA" | grep -q "Payload/RedDuoDuo.app/RedDuoDuo"
+
+          SIZE=$(du -h "$IPA" | cut -f1)
+          SHA=$(shasum -a 256 "$IPA" | cut -d' ' -f1)
+          ARCH=$(lipo -archs "$APP_PATH/RedDuoDuo")
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${BUILD}" >> "$GITHUB_OUTPUT"
+          echo "ipa=${IPA}" >> "$GITHUB_OUTPUT"
+          echo "IPA_PATH=${IPA}" >> "$GITHUB_ENV"
+          echo "IPA_SIZE=${SIZE}" >> "$GITHUB_ENV"
+          echo "IPA_SHA256=${SHA}" >> "$GITHUB_ENV"
+          echo "MIN_OS=${MIN_OS}" >> "$GITHUB_ENV"
+          echo "APP_ARCH=${ARCH}" >> "$GITHUB_ENV"
+
+          {
+            echo "### RedDuoDuo 未签名 IPA 构建完成"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 版本 | ${VERSION} (${BUILD}) |"
+            echo "| 文件 | \`${IPA}\` |"
+            echo "| 大小 | ${SIZE} |"
+            echo "| SHA-256 | \`${SHA}\` |"
+            echo "| 最低系统 | iOS ${MIN_OS} |"
+            echo "| 架构 | ${ARCH} |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo ""
+            echo "产物在本页 **Artifacts** 区域下载（GitHub 会把单个 IPA 再包一层 zip，解压即得 .ipa）。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RedDuoDuo-${{ steps.package.outputs.version }}-unsigned-ipa
+          path: ${{ steps.package.outputs.ipa }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布到 GitHub Release（仅 v* tag）
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
+          fi
+          gh release upload "$TAG" "$IPA_PATH" --clobber

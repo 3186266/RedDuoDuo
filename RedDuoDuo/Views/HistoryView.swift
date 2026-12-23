@@ -5,6 +5,7 @@ struct HistoryView: View {
 
     @State private var safeInsets = RDScreenMetrics.keyWindowSafeAreaInsets
     @State private var scrollOffset: CGFloat = 0
+    @State private var scrollBaseY: CGFloat?
     @State private var wasScrolledPastTopBar = false
     @State private var showClearConfirm = false
     @State private var refreshing = false
@@ -56,10 +57,14 @@ struct HistoryView: View {
                                 .padding(.trailing, trailingPad)
                                 .padding(.bottom, RD.Space.xl)
                                 .frame(width: fullWidth, alignment: .leading)
+                                .background(RDVerticalScrollOffsetProbe(space: "history-scroll"))
                             }
-                            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                                geo.contentOffset.y + geo.contentInsets.top
-                            } action: { _, offset in
+                            .coordinateSpace(name: "history-scroll")
+                            .onPreferenceChange(RDScrollOffsetYKey.self) { minY in
+                                guard minY.isFinite else { return }
+                                let base = scrollBaseY ?? minY
+                                if scrollBaseY == nil { scrollBaseY = minY }
+                                let offset = base - minY
                                 scrollOffset = offset
                                 let crossed = offset > 28
                                 if crossed && !wasScrolledPastTopBar {

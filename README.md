@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/happybrownie/RedDuoDuo/releases/latest"><img src="https://img.shields.io/github/v/release/happybrownie/RedDuoDuo" alt="最新版本"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/happybrownie/RedDuoDuo" alt="许可证 GPL-3.0"></a>
-  <img src="https://img.shields.io/badge/iOS-26.0%2B-black" alt="iOS 26.0+">
+  <img src="https://img.shields.io/badge/iOS-16.0%2B-black" alt="iOS 16.0+">
   <a href="https://github.com/happybrownie/RedDuoDuo/stargazers"><img src="https://img.shields.io/github/stars/happybrownie/RedDuoDuo" alt="Stars"></a>
 </p>
 
@@ -43,6 +43,10 @@
 
 说明：免费 Apple ID 签名的应用有效期为 7 天，AltStore / SideStore 可在后台自动续签；付费开发者账号签名的有效期为 1 年。本应用未申请任何特殊权限（entitlement），也没有 App 分组与验签自检，重签不影响功能。
 
+**无根越狱设备（如 iOS 16.6.1）**：无需 Apple ID 重签，直接用未签名 IPA 安装即可——
+- **TrollStore**（若设备与系统支持）：用 TrollInstallerX 等安装 TrollStore 后，把 IPA 分享到 TrollStore 安装，永久签名不过期；
+- **越狱插件方式**：安装 AppSync Unified 后，用 Filza 点击 IPA 安装（或 `ipainstaller` 等工具）。
+
 ## 常见问题
 
 - **需要越狱吗？** 不需要，自签安装即可。
@@ -53,8 +57,10 @@
 
 ## 系统与构建要求
 
-- **运行设备**：iOS 27.1 及以上（本项目面向 iPhone Duo 等新设备开发，部署目标 iOS 26.0，但部分布局 API 需要 iOS 27.1）
-- **构建环境**：macOS + **Xcode 27.1 或更高版本**（必须包含 iOS 27.1 SDK，否则 `reservedRegions` 等 API 处会编译失败）
+- **运行设备**：iOS 16.0 及以上（**iOS 16 兼容移植版**，部署目标 `16.0`，已验证目标设备形态为 iOS 16.6.1 无根越狱手机）。
+  - 原版面向 iPhone Duo，要求 iOS 27.1+；本移植版移除了 iOS 27.1 `reservedRegions` 物理铰链依赖，并将 iOS 26 液态玻璃、iOS 18 滚动偏移监听、iOS 17 动画与 `onChange` 等新 API 回退到 iOS 16 等价实现。
+  - 在 iOS 16–25 上玻璃按钮回退为 `ultraThinMaterial` + 填充 + 细描边；物理半折自动分屏不可用，手动「追剧台」分屏、其余功能保持一致。
+- **构建环境**：macOS + **Xcode 15 或更高版本**（使用 iOS 17 SDK 及以上；Xcode 26+ 下 iOS 26 设备仍自动使用原生 `glassEffect`）
 - **工具**：[XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
 
 ## 从源码构建
@@ -76,6 +82,17 @@
 4. 用 Xcode 打开 `RedDuoDuo.xcodeproj`，在 Signing & Capabilities 里选择你自己的开发团队（Team），即可编译、安装到自己的设备。
 
 签名方式不限：个人开发者证书、免费 Apple ID、付费开发者账号均可。
+
+### 自动构建（GitHub Actions，无需 Mac）
+
+仓库内置 [`.github/workflows/build-ipa.yml`](.github/workflows/build-ipa.yml)，把代码推送到你自己的 GitHub 仓库（main 或 master 分支）即可自动产出**未签名 IPA**，不需要配置任何 Secrets / 证书：
+
+1. Fork 或推送本仓库到 GitHub；
+2. 在仓库 **Actions** 页等待 `Build Unsigned IPA` 运行结束（首次会下载约 1 GB 的 MobileVLCKit 并缓存，耗时较长；后续命中缓存会快很多）；
+3. 在该次运行页面底部的 **Artifacts** 下载 `RedDuoDuo-x.y.z-unsigned-ipa`（GitHub 会再包一层 zip，解压即得 `.ipa`），运行摘要里会列出文件大小、SHA-256、最低系统版本与架构；
+4. 也可以手动在 Actions 页点击 **Run workflow**；或推送 `v*` tag（例如 `git tag v1.4.9 && git push origin v1.4.9`），会额外自动创建 GitHub Release 并附上 IPA。
+
+说明：构建在 `macos-26` 运行器（Xcode 26 / iOS 26 SDK）上进行，使用 `CODE_SIGNING_ALLOWED=NO` 产出未签名包，部署目标为 iOS 16.0；产物保留 30 天，安装方式同上文「下载与安装」。
 
 ## 使用说明
 

@@ -54,11 +54,16 @@ jobs:
           path: Vendor/VLCKit/VLCKit-all.xcframework
           key: vlckit-3.6.0-${{ runner.os }}-${{ runner.arch }}
 
-      - name: 安装 XcodeGen
+      - name: 安装 XcodeGen（官方预编译二进制）
         shell: bash
         run: |
+          set -euo pipefail
           if ! command -v xcodegen >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+            # 不走 brew：无预编译 bottle 时会现场源码编译，耗时十几分钟。
+            curl -fsSL -o /tmp/xcodegen.zip \
+              https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+            unzip -q -o /tmp/xcodegen.zip -d /tmp/xcodegen
+            sudo /tmp/xcodegen/xcodegen/install.sh /usr/local
           fi
           xcodegen --version
 

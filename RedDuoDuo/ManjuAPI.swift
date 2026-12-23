@@ -1319,8 +1319,17 @@ actor ManjuAPI {
                             return ranked.map(\.info)
                         }
                         if summary.skippedVC2 > 0 {
-                            AppLog.write("PLAYV5 unsupported vid=\(vid) skip_vc2=\(summary.skippedVC2) skip_key=\(summary.skippedKey)")
-                            throw ManjuError.noMainURL("该集仅提供 bytevc2 (bvc2) 编码流，当前播放器暂不支持解码")
+                            AppLog.write("PLAYV5 unsupported vid=\(vid) skip_vc2=\(summary.skippedVC2) skip_key=\(summary.skippedKey) fallback_api=\(summary.fallbackAPI == nil ? 0 : 1)")
+                            if let fallback = summary.fallbackAPI {
+                                if let negotiated = await negotiateCompatibleStreams(
+                                    fallbackURL: fallback, vid: vid, seriesID: seriesID, identity: pseudo
+                                ) {
+                                    AppLog.write("PLAYV5 negotiated vid=\(vid) candidates=\(negotiated.count) first=\(negotiated[0].info.definition):\(negotiated[0].info.codec)")
+                                    consecutiveRegistrations = 0
+                                    return negotiated.map(\.info)
+                                }
+                            }
+                            throw ManjuError.noMainURL("该集仅提供 bytevc2 (bvc2) 编码流，兼容转码协商未返回可播流")
                         }
                     }
                 } catch let error as ManjuError {
@@ -1454,6 +1463,7 @@ actor ManjuAPI {
         let totalStreams: Int
         let skippedVC2: Int
         let skippedKey: Int
+        let fallbackAPI: String?
     }
 
     /// 判定顺序与 1.2 (2) 真机验证口径一致：高度优先、同高度比码率（均为从高到低）。
@@ -1521,6 +1531,8 @@ actor ManjuAPI {
             AppLog.write("PLAY parse no video_model vid=\(vid) keys=\(payload.keys.sorted().joined(separator: ","))")
             return nil
         }
+        let fallbackAPI = Self.extractFallbackAPIURL(vm["fallback_api"])
+            ?? Self.extractFallbackAPIURL(payload["fallback_api"])
 
         var list: [[String: Any]] = []
         if let arr = vm["video_list"] as? [[String: Any]] {
@@ -1605,8 +1617,116 @@ actor ManjuAPI {
             minServerHeight: minServerHeight == Int.max ? 0 : minServerHeight,
             totalStreams: list.count,
             skippedVC2: skippedVC2,
-            skippedKey: skippedKey
+            skippedKey: skippedKey,
+            fallbackAPI: fallbackAPI
         )
+    }
+
+    /// 从 video_model.fallback_api 提取兼容转码端点，兼容字符串 / 对象 / 数组形态。
+    private static func extractFallbackAPIURL(_ raw: Any?) -> String? {
+        guard let raw else { return nil }
+        var candidate = ""
+        if let text = raw as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("{"), let d = trimmed.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let nested = JSONValue.string(obj["fallback_api"]) {
+                candidate = nested
+            } else {
+                candidate = trimmed
+            }
+        } else if let obj = raw as? [String: Any] {
+            candidate = JSONValue.string(obj["fallback_api"]) ?? ""
+        } else if let arr = raw as? [Any], let first = arr.first {
+            if let text = first as? String { candidate = text }
+            else if let obj = first as? [String: Any] {
+                candidate = JSONValue.string(obj["fallback_api"]) ?? ""
+            }
+        }
+        candidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty,
+              let comp = URLComponents(string: candidate),
+              comp.scheme?.lowercased() == "https",
+              let host = comp.host, !host.isEmpty,
+              comp.user == nil,
+              comp.password == nil else { return nil }
+        return comp.string
+    }
+
+    /// 该集仅下发 bytevc2 时，使用 video_model.fallback_api 走官方兼容转码协商：
+    /// 依次尝试 codec_type=1 / codec_type=3 / codec_type=0&force_codec=h264 以及原始端点，
+    /// 从 video_info.data.video_list 解析 H.264/HEVC 等可播流。不携带任何账号 Cookie。
+    private func negotiateCompatibleStreams(
+        fallbackURL: String,
+        vid: String,
+        seriesID: String,
+        identity: Identity
+    ) async -> [StreamCandidate]? {
+        guard let comp = URLComponents(string: fallbackURL) else { return nil }
+        let overrideSets: [[String: String]] = [
+            ["codec_type": "1"],
+            ["codec_type": "3"],
+            ["codec_type": "0", "force_codec": "h264"],
+            [:],
+        ]
+        for overrides in overrideSets {
+            var c = comp
+            var items = c.queryItems ?? []
+            for (k, v) in overrides {
+                if let idx = items.firstIndex(where: { $0.name == k }) {
+                    items[idx] = URLQueryItem(name: k, value: v)
+                } else {
+                    items.append(URLQueryItem(name: k, value: v))
+                }
+            }
+            c.queryItems = items
+            guard let url = c.url else { continue }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 12
+            req.setValue(HGPlaybackV5.tabUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            let tag = overrides.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: ",")
+            do {
+                let (data, response) = try await session.data(for: req)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                AppLog.write("PLAYV5 negotiate vid=\(vid) variant=\(tag.isEmpty ? "raw" : tag) status=\(status) bytes=\(data.count)")
+                guard status == 200, !data.isEmpty,
+                      let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                var videoInfo: Any? = root["video_info"]
+                if let text = videoInfo as? String, let d = text.data(using: .utf8) {
+                    videoInfo = try? JSONSerialization.jsonObject(with: d)
+                }
+                guard let infoWrapper = videoInfo as? [String: Any] else {
+                    AppLog.write("PLAYV5 negotiate missing video_info variant=\(tag)")
+                    continue
+                }
+                var info: Any? = infoWrapper["data"]
+                if let text = info as? String, let d = text.data(using: .utf8) {
+                    info = try? JSONSerialization.jsonObject(with: d)
+                }
+                guard let infoDict = info as? [String: Any] else {
+                    AppLog.write("PLAYV5 negotiate missing video_info.data variant=\(tag)")
+                    continue
+                }
+                let modelEntry: [String: Any] = ["video_model": infoDict]
+                let bucketEntry: [String: Any] = [vid: modelEntry]
+                let synthetic: [String: Any] = ["data": ["1004": bucketEntry]]
+                guard let parsed = parseStreamCandidates(json: synthetic, vid: vid, seriesID: seriesID, identity: identity) else {
+                    AppLog.write("PLAYV5 negotiate parse failed variant=\(tag)")
+                    continue
+                }
+                let ranked = Self.rankCandidates(parsed.candidates)
+                if let first = ranked.first {
+                    AppLog.write("PLAYV5 negotiate hit variant=\(tag) streams=\(parsed.totalStreams) candidates=\(ranked.count) skip_vc2=\(parsed.skippedVC2) skip_key=\(parsed.skippedKey) first=\(first.info.definition):\(first.info.codec)")
+                    return ranked
+                }
+                AppLog.write("PLAYV5 negotiate empty variant=\(tag) skip_vc2=\(parsed.skippedVC2) skip_key=\(parsed.skippedKey)")
+            } catch {
+                AppLog.write("PLAYV5 negotiate error variant=\(tag) msg=\(error.localizedDescription)")
+            }
+        }
+        return nil
     }
 
     private func mediaURLString(_ value: Any?, seed: Data?) -> String? {

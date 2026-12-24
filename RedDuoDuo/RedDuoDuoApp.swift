@@ -6,6 +6,7 @@ extension Notification.Name {
 
 @main
 struct RedDuoDuoApp: App {
+    @UIApplicationDelegateAdaptor(RDAppDelegate.self) private var appDelegate
     @StateObject private var history = WatchHistory.shared
     @StateObject private var auth = AuthStore.shared
     @AppStorage(AppearanceMode.storageKey) private var appearanceMode: AppearanceMode = .system

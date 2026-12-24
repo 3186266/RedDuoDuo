@@ -1,5 +1,105 @@
 import SwiftUI
 
+/// 首页吸顶栏独立状态容器：滚动越过阈值时只刷新顶栏，不触发整个首页视图树重建。
+final class HomeChromeModel: ObservableObject {
+    @Published var scrolledPastTopBar = false
+    private let tracker = RDScrollTracker()
+
+    func handleVerticalScroll(_ offset: CGFloat) {
+        let e = tracker.updateVerticalOffset(offset)
+        if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
+        if e.entered { RDHaptics.shared.playStickyBarCrossed() }
+    }
+}
+
+/// 首页顶部栏：独立观察 `HomeChromeModel`，滚动时只有该小视图重算。
+private struct HomeTopBarView: View {
+    @ObservedObject var chrome: HomeChromeModel
+    let wide: Bool
+    let topInset: CGFloat
+    let leadingPad: CGFloat
+    let trailingPad: CGFloat
+    let pickingRandom: Bool
+    let isEmpty: Bool
+    let onOpenHooks: () -> Void
+    let onRandomPick: () -> Void
+    let onRefresh: () -> Void
+
+    var body: some View {
+        let scrolled = chrome.scrolledPastTopBar
+        HStack(spacing: 8) {
+            HStack(spacing: 9) {
+                RDGemPlayMark(size: 28)
+                Text("红果漫剧")
+                    .font(.system(size: 20, weight: .black))
+                    .foregroundStyle(RD.Palette.textPrimary)
+                    .rdTitleShadow()
+            }
+
+            Spacer(minLength: 6)
+
+            // A9: 试看切片入口
+            Button {
+                RDHaptics.shared.playGlassTap()
+                onOpenHooks()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "flame.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(RD.Palette.gemAccentText)
+                    Text(wide ? "第一集试看" : "试看")
+                        .font(RD.Font.caption.weight(.bold))
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .rdGlassCircleCapsule()
+            }
+            .buttonStyle(RDPosterButtonStyle())
+
+            // A11: 帮我挑一部
+            Button {
+                onRandomPick()
+            } label: {
+                HStack(spacing: 4) {
+                    if pickingRandom {
+                        ProgressView().controlSize(.mini).tint(RD.Palette.textPrimary)
+                    } else {
+                        Image(systemName: "dice.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(RD.Palette.platinum)
+                    }
+                    Text(wide ? "帮我挑一部" : "挑剧")
+                        .font(RD.Font.caption.weight(.bold))
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .rdGlassCircleCapsule()
+            }
+            .buttonStyle(RDPosterButtonStyle())
+            .disabled(pickingRandom || isEmpty)
+
+            Button {
+                onRefresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 34, height: 34)
+                    .rdGlassCircle()
+            }
+            .buttonStyle(RDPosterButtonStyle())
+            .accessibilityLabel("刷新")
+        }
+        .padding(.top, max(topInset + 6, 12))
+        .padding(.bottom, 10)
+        .padding(.leading, leadingPad)
+        .padding(.trailing, trailingPad)
+        .background {
+            RDStickyTopBarBackground(scrolled: scrolled)
+        }
+        .animation(RD.Motion.fade, value: scrolled)
+    }
+}
+
 struct HomeView: View {
     @EnvironmentObject private var history: WatchHistory
     @EnvironmentObject private var auth: AuthStore
@@ -26,8 +126,7 @@ struct HomeView: View {
     @State private var selectedTag: String? = nil
     @State private var heroIndexOffset: Int = 0
     @State private var safeInsets = RDScreenMetrics.keyWindowSafeAreaInsets
-    @State private var scrolledPastTopBar = false
-    @State private var scrollTracker = RDScrollTracker()
+    @State private var chrome = HomeChromeModel()
     @State private var shelfTracker = RDScrollTracker()
     @State private var topRankTracker = RDScrollTracker()
     @State private var didFireFeedEndHaptic = false
@@ -57,7 +156,7 @@ struct HomeView: View {
                     ZStack(alignment: .top) {
                         ScrollViewReader { scrollProxy in
                             ScrollView {
-                                VStack(alignment: .leading, spacing: RD.Space.xl) {
+                                LazyVStack(alignment: .leading, spacing: RD.Space.xl) {
                                     Color.clear.frame(height: 0).id("home-top-anchor")
 
                                     if let notice = auth.sessionExpiredNotice {
@@ -132,9 +231,7 @@ struct HomeView: View {
                                 .frame(width: fullWidth, alignment: .leading)
                                 .background(
                                     RDScrollObserver(axis: .vertical) { metrics in
-                                        let e = scrollTracker.updateVerticalOffset(metrics.offset)
-                                        if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }
-                                        if e.entered { RDHaptics.shared.playStickyBarCrossed() }
+                                        chrome.handleVerticalScroll(metrics.offset)
                                     }
                                 )
                             }
@@ -152,7 +249,26 @@ struct HomeView: View {
                             }
                         }
 
-                        topBar(wide: wide, leadingPad: leadingPad, trailingPad: trailingPad)
+                        HomeTopBarView(
+                            chrome: chrome,
+                            wide: wide,
+                            topInset: safeInsets.top,
+                            leadingPad: leadingPad,
+                            trailingPad: trailingPad,
+                            pickingRandom: pickingRandom,
+                            isEmpty: series.isEmpty,
+                            onOpenHooks: {
+                                if let onOpenGoldenHooks { onOpenGoldenHooks() } else { showHookModal = true }
+                            },
+                            onRandomPick: { Task { await pickRandomDramaAndPlay() } },
+                            onRefresh: {
+                                RDHaptics.shared.playPullRefreshTriggered()
+                                Task {
+                                    await load(force: true)
+                                    RDHaptics.shared.playPullRefreshComplete()
+                                }
+                            }
+                        )
                     }
                     .frame(width: fullWidth)
                 }
@@ -190,90 +306,6 @@ struct HomeView: View {
                 }
             }
         }
-    }
-
-    // MARK: 顶栏（安全区自适应 + 随滚动渐入磨砂黑底）
-
-    private func topBar(wide: Bool, leadingPad: CGFloat, trailingPad: CGFloat) -> some View {
-        let scrolled = scrolledPastTopBar
-        return HStack(spacing: 8) {
-            HStack(spacing: 9) {
-                RDGemPlayMark(size: 28)
-                Text("红果漫剧")
-                    .font(.system(size: 20, weight: .black))
-                    .foregroundStyle(RD.Palette.textPrimary)
-                    .rdTitleShadow()
-            }
-
-            Spacer(minLength: 6)
-
-            // A9: 试看切片入口
-            Button {
-                RDHaptics.shared.playGlassTap()
-                if let onOpenGoldenHooks {
-                    onOpenGoldenHooks()
-                } else {
-                    showHookModal = true
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "flame.fill")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(RD.Palette.gemAccentText)
-                    Text(wide ? "第一集试看" : "试看")
-                        .font(RD.Font.caption.weight(.bold))
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .rdGlassCircleCapsule()
-            }
-            .buttonStyle(RDPosterButtonStyle())
-
-            // A11: 帮我挑一部
-            Button {
-                Task { await pickRandomDramaAndPlay() }
-            } label: {
-                HStack(spacing: 4) {
-                    if pickingRandom {
-                        ProgressView().controlSize(.mini).tint(RD.Palette.textPrimary)
-                    } else {
-                        Image(systemName: "dice.fill")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(RD.Palette.platinum)
-                    }
-                    Text(wide ? "帮我挑一部" : "挑剧")
-                        .font(RD.Font.caption.weight(.bold))
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .rdGlassCircleCapsule()
-            }
-            .buttonStyle(RDPosterButtonStyle())
-            .disabled(pickingRandom || series.isEmpty)
-
-            Button {
-                RDHaptics.shared.playPullRefreshTriggered()
-                Task {
-                    await load(force: true)
-                    RDHaptics.shared.playPullRefreshComplete()
-                }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 34, height: 34)
-                    .rdGlassCircle()
-            }
-            .buttonStyle(RDPosterButtonStyle())
-            .accessibilityLabel("刷新")
-        }
-        .padding(.top, max(safeInsets.top + 6, 12))
-        .padding(.bottom, 10)
-        .padding(.leading, leadingPad)
-        .padding(.trailing, trailingPad)
-        .background {
-            RDStickyTopBarBackground(scrolled: scrolled)
-        }
-        .animation(RD.Motion.fade, value: scrolled)
     }
 
     // MARK: Hero（大屏网飞式内嵌圆角卡 / 小屏收紧高度完整呈宽防重字）
@@ -1310,8 +1342,6 @@ private struct TopRankCard: View {
                         RoundedRectangle(cornerRadius: RD.Radius.poster, style: .continuous)
                             .strokeBorder(isTop3 ? RD.Gem.anchorBorderGradient : RD.Gem.posterBorderGradient, lineWidth: isTop3 ? 0.9 : 0.7)
                     }
-                    .shadow(color: isTop3 ? RD.Palette.gemGlow : .clear, radius: 6, y: 2)
-                    .shadow(color: RD.Palette.posterShadow, radius: 6, y: 3)
                     .padding(.leading, rank >= 10 ? 34 : 26)
 
                 RDRankNumberView(rank: rank)

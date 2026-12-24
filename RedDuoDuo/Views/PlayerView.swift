@@ -413,6 +413,7 @@ struct PlayerView: View {
         .statusBarHidden(true)
         .environment(\.colorScheme, .dark)
         .onAppear {
+            RDOrientation.shared.beginPlayer()
             controller.setBackgroundAudioEnabled(prefs.backgroundAudioEnabled)
             controller.setAudioOnlyMode(isAudioMode)
             attachNowPlayingHandlers()
@@ -477,6 +478,7 @@ struct PlayerView: View {
                 pendingCleanupEpisode = nil
                 OfflineCacheManager.shared.autoCleanFinishedEpisodeIfEnabled(ep, seriesID: activeSeries.id)
             }
+            RDOrientation.shared.endPlayer()
             NowPlayingService.shared.clear()
             controller.stopPictureInPicture()
             controller.stop()
@@ -650,6 +652,21 @@ struct PlayerView: View {
                 .buttonStyle(.plain)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            // 全屏横屏观看：强制旋转到横屏，再次点击回到竖屏
+            Button {
+                RDHaptics.shared.playGlassTap()
+                RDOrientation.shared.toggleLandscape()
+                pokeControls()
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: iconSize, height: iconSize)
+                    .rdGlassCircle()
+            }
+            .accessibilityLabel("全屏横屏观看")
+            .accessibilityIdentifier("player-rotate-landscape")
 
             // A8: 息屏听剧按钮
             Button {

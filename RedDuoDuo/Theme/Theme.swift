@@ -766,8 +766,20 @@ struct RDGemFacetSurface<S: InsettableShape>: View {
     var pressed: Bool = false
     var shadowRadius: CGFloat = 7
     var borderWidth: CGFloat = 0.9
+    /// 小面积高频元素（角标/小节条等）关闭离屏高斯投影，避免滚动时逐帧重算。
+    var castShadow: Bool = true
 
     var body: some View {
+        if castShadow {
+            surfaceView
+                .shadow(color: RD.Palette.gemCore.opacity(pressed ? 0.22 : 0.36), radius: pressed ? 4 : shadowRadius, x: 0, y: pressed ? 1 : 2)
+                .shadow(color: RD.Palette.secondaryButtonShadow, radius: 4, x: 0, y: 2)
+        } else {
+            surfaceView
+        }
+    }
+
+    private var surfaceView: some View {
         ZStack {
             // 1. 深石榴通透本体
             shape.fill(RD.Gem.fillGradient)
@@ -821,8 +833,6 @@ struct RDGemFacetSurface<S: InsettableShape>: View {
             shape
                 .strokeBorder(RD.Gem.innerRimGradient, lineWidth: borderWidth)
         }
-        .shadow(color: RD.Palette.gemCore.opacity(pressed ? 0.22 : 0.36), radius: pressed ? 4 : shadowRadius, x: 0, y: pressed ? 1 : 2)
-        .shadow(color: RD.Palette.secondaryButtonShadow, radius: 4, x: 0, y: 2)
     }
 }
 
@@ -1115,9 +1125,9 @@ struct RDIconButtonStyle: ButtonStyle {
 /// 卡片通用按压反馈（海报 / Top10 / 继续观看 / 搜索 / 观看记录）。
 struct RDPosterButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
+        // 去掉 brightness 滤镜：网格里每张卡片都挂一层颜色矩阵会显著拖慢滚动，仅保留廉价的缩放反馈。
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.955 : 1)
-            .brightness(configuration.isPressed ? -0.05 : 0)
             .animation(RD.Motion.press, value: configuration.isPressed)
     }
 }
@@ -1204,7 +1214,7 @@ struct RDGemPosterChrome: ViewModifier {
                     .strokeBorder(RD.Gem.posterBorderGradient, lineWidth: 0.65)
                     .allowsHitTesting(false)
             }
-            .shadow(color: RD.Palette.posterShadow, radius: 6, x: 0, y: 3)
+            // 网格/横向片单里有几十张海报，逐张高斯阴影会让滚动掉帧；改用描边与高光维持层次。
     }
 }
 
@@ -1311,7 +1321,7 @@ struct RDSectionHeader: View {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
             if accentMark {
                 let barShape = RoundedRectangle(cornerRadius: 2, style: .continuous)
-                RDGemFacetSurface(shape: barShape, shadowRadius: 3, borderWidth: 0.65)
+                RDGemFacetSurface(shape: barShape, shadowRadius: 3, borderWidth: 0.65, castShadow: false)
                     .frame(width: 3.5, height: 17)
                     .offset(y: 2)
             }
@@ -1349,7 +1359,7 @@ struct RDBadgePill: View {
             .padding(.vertical, 2.5)
             .background {
                 if accent {
-                    RDGemFacetSurface(shape: shape, shadowRadius: 3, borderWidth: 0.75)
+                    RDGemFacetSurface(shape: shape, shadowRadius: 3, borderWidth: 0.75, castShadow: false)
                 } else {
                     ZStack {
                         shape.fill(Color.black.opacity(0.76))
@@ -1453,8 +1463,6 @@ struct RDRankNumberView: View {
                     )
                 )
         }
-        .shadow(color: topTier ? RD.Palette.gemGlow : .clear, radius: 6, y: 2)
-        .shadow(color: RD.Palette.posterShadow, radius: 4, y: 2)
         .accessibilityHidden(true)
     }
 }
@@ -1626,7 +1634,6 @@ struct RDSkeletonBox: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         shape
             .fill(fill)
-            .modifier(RDShimmerModifier())
             .overlay {
                 if gemBorder {
                     shape.strokeBorder(RD.Palette.gemBorderSoft, lineWidth: 0.7)

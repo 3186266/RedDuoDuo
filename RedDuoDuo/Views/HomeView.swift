@@ -5,6 +5,7 @@ final class HomeChromeModel: ObservableObject {
     @Published var scrolledPastTopBar = false
     private let tracker = RDScrollTracker()
 
+    @MainActor
     func handleVerticalScroll(_ offset: CGFloat) {
         let e = tracker.updateVerticalOffset(offset)
         if e.crossed != scrolledPastTopBar { scrolledPastTopBar = e.crossed }

@@ -653,21 +653,6 @@ struct PlayerView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // 全屏横屏观看：强制旋转到横屏，再次点击回到竖屏
-            Button {
-                RDHaptics.shared.playGlassTap()
-                RDOrientation.shared.toggleLandscape()
-                pokeControls()
-            } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: compact ? 13 : 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: iconSize, height: iconSize)
-                    .rdGlassCircle()
-            }
-            .accessibilityLabel("全屏横屏观看")
-            .accessibilityIdentifier("player-rotate-landscape")
-
             // A8: 息屏听剧按钮
             Button {
                 toggleAudioMode()
@@ -780,6 +765,8 @@ struct PlayerView: View {
 
                 ratePickerButton(expanded: false)
 
+                fullscreenRotateButton(expanded: false)
+
                 fitModeButton(expanded: false)
             }
 
@@ -803,10 +790,11 @@ struct PlayerView: View {
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 episodeDrawerButton(expanded: true)
                 ratePickerButton(expanded: true)
                 fitModeButton(expanded: true)
+                fullscreenRotateButton(expanded: true)
             }
             .frame(maxWidth: .infinity)
         }
@@ -1058,6 +1046,34 @@ struct PlayerView: View {
             .padding(.bottom, sideMode ? 16 : max(bottomPad, 16))
             .padding(.top, sideMode ? 16 : 0)
         }
+    }
+
+    /// 一键横屏全屏观看：强制旋转到横屏，再次点击回到竖屏。
+    private func fullscreenRotateButton(expanded: Bool) -> some View {
+        Button {
+            RDHaptics.shared.playGlassTap()
+            RDOrientation.shared.toggleLandscape()
+            pokeControls()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .bold))
+                Text("全屏观看")
+                    .font(RD.Font.caption.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, expanded ? 8 : 12)
+            .frame(maxWidth: expanded ? .infinity : nil)
+            .frame(height: expanded ? 36 : 34)
+            .rdGlassCircleCapsule()
+            .frame(minWidth: expanded ? 44 : nil, minHeight: expanded ? 44 : nil)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RDPosterButtonStyle())
+        .accessibilityLabel("全屏横屏观看")
+        .accessibilityIdentifier("player-rotate-landscape")
     }
 
     /// 填充 / 全屏（完整显示）切换按钮：图标形态沿用 DouDuo `DYFitCornerGlyph` 约定 + 模式标签。
